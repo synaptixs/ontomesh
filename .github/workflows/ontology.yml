@@ -8,6 +8,7 @@ on:
       - "onboard.py"
       - "toolkit.py"
       - "tests/sparql/**.sparql"
+      - "tests/test_sosa_ssn_preflight.py"
       - ".github/workflows/ontology.yml"
   push:
     branches:
@@ -37,6 +38,9 @@ jobs:
       # templates phase.
       - name: Install the package
         run: pip install -e .
+
+      - name: Run SOSA/SSN alignment preflight
+        run: python -m unittest discover -s tests -p test_sosa_ssn_preflight.py -v
 
       # One invocation, not an enumerated list. The generate job previously
       # ran a hand-listed subset of phases while the baseline was recorded
