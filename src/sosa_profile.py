@@ -61,7 +61,7 @@ def export_profile(source: Path, output: Path) -> dict:
             hashes[name] = hashlib.sha256(data).hexdigest()
     operational = Graph()
     operational.add((PROFILE, RDF.type, OWL.Ontology))
-    operational.add((PROFILE, DCTERMS.conformsTo, DRAFT))
+    operational.add((PROFILE, DCTERMS.references, DRAFT))
     operational.add((PROFILE, RDFS.comment,
                      Literal("Experimental application profile; not W3C conformance.")))
     discovery = Graph()
