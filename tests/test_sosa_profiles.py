@@ -703,3 +703,129 @@ def test_ingest_drift_rejects_invalid_lookup_iri(field):
     with pytest.raises(ValueError):
         ingest_drift_psi(**lookup, reader=reader, resolve_source=forbidden,
                          read_record=forbidden)
+
+
+# Transactional, opt-in SQLite backend. Source data is synthetic.
+from src.sosa_drift_store import SqliteDriftStore, DriftGraphConflict
+import sqlite3
+
+
+def test_drift_store_persistence_replay_revocation(tmp_path):
+    payload, source, reader = drift_input()
+    path = tmp_path / "drift.sqlite"
+    store = SqliteDriftStore(path)
+    key = (source.record_iri, source.snapshot_iri)
+    assert store.register(source, payload)
+    assert not store.register(source, payload)
+    with pytest.raises(PermissionError):
+        store.read_graph(*key, reader)
+    graph = store.ingest(*key, reader)
+    assert conforms(graph)[0]
+    reopened = SqliteDriftStore(path)
+    replay = reopened.ingest(*key, reader)
+    actual = reopened.read_graph(*key, replace(reader, principal="bob"))
+    assert graph.identifier == replay.identifier == actual.identifier
+    assert set(graph) == set(replay) == set(actual)
+    actual.remove((None, None, None))
+    assert set(reopened.read_graph(*key, reader)) == set(graph)
+    assert reopened.revoke(source.tenant, *key)
+    assert not reopened.revoke(source.tenant, *key)
+    assert not reopened.register(source, payload)
+    for operation in (reopened.ingest, reopened.read_graph):
+        with pytest.raises(PermissionError, match="^drift source access denied$"):
+            operation(*key, reader)
+
+
+@pytest.mark.parametrize("change", [{"tenant": "tenant-b"}, {"principal": "mallory"},
+                                     {"clearance": "Internal"}, {"tenant": ""},
+                                     {"principal": ""}, {"clearance": "unknown"}])
+def test_drift_store_denied_reader(tmp_path, change):
+    payload, source, reader = drift_input()
+    store = SqliteDriftStore(tmp_path / "drift.sqlite")
+    key = (source.record_iri, source.snapshot_iri)
+    store.register(source, payload)
+    store.ingest(*key, reader)
+    for operation in (store.ingest, store.read_graph):
+        with pytest.raises(PermissionError, match="^drift source access denied$"):
+            operation(*key, replace(reader, **change))
+
+
+def test_drift_store_tenant_isolation(tmp_path):
+    payload, source, reader = drift_input()
+    store = SqliteDriftStore(tmp_path / "drift.sqlite")
+    key = (source.record_iri, source.snapshot_iri)
+    store.register(source, payload)
+    other = replace(source, tenant="tenant-b", readers=frozenset({"carol"}))
+    store.register(other, payload)
+    other_reader = replace(reader, tenant="tenant-b", principal="carol")
+    first = store.ingest(*key, reader)
+    second = store.ingest(*key, other_reader)
+    assert first.identifier != second.identifier
+    assert store.revoke(source.tenant, *key)
+    assert set(store.read_graph(*key, other_reader)) == set(second)
+
+
+@pytest.mark.parametrize("payload", [None, b"", b"x" * (1024 * 1024 + 1), b"changed"])
+def test_drift_store_registration_rejects_invalid_payload(tmp_path, payload):
+    _, source, _ = drift_input()
+    store = SqliteDriftStore(tmp_path / "drift.sqlite")
+    with pytest.raises(ValueError):
+        store.register(source, payload)
+
+
+def test_drift_store_immutable_source_conflict(tmp_path):
+    payload, source, reader = drift_input()
+    store = SqliteDriftStore(tmp_path / "drift.sqlite")
+    key = (source.record_iri, source.snapshot_iri)
+    store.register(source, payload)
+    expected = store.ingest(*key, reader)
+    with pytest.raises(DriftGraphConflict):
+        store.register(replace(source, readers=frozenset({"mallory"})), payload)
+    assert set(store.read_graph(*key, reader)) == set(expected)
+
+
+def test_drift_store_failed_publication_rolls_back(tmp_path):
+    payload, source, reader = drift_input()
+    path = tmp_path / "drift.sqlite"
+    store = SqliteDriftStore(path)
+    key = (source.record_iri, source.snapshot_iri)
+    store.register(source, payload)
+    with sqlite3.connect(path) as db:
+        db.execute("""
+            CREATE TRIGGER fail_publish BEFORE UPDATE OF graph_nt ON sosa_drift_snapshot
+            BEGIN SELECT RAISE(ABORT, 'injected failure'); END
+        """)
+    with pytest.raises(sqlite3.IntegrityError, match="injected failure"):
+        store.ingest(*key, reader)
+    with pytest.raises(PermissionError):
+        store.read_graph(*key, reader)
+    with sqlite3.connect(path) as db:
+        assert db.execute("SELECT graph_iri, graph_nt FROM sosa_drift_snapshot").fetchone() == (None, None)
+        db.execute("DROP TRIGGER fail_publish")
+    assert set(store.ingest(*key, reader)) == set(project_drift_psi(payload, source, reader))
+
+
+def test_drift_store_conflicting_graph_never_overwritten(tmp_path):
+    payload, source, reader = drift_input()
+    path = tmp_path / "drift.sqlite"
+    store = SqliteDriftStore(path)
+    key = (source.record_iri, source.snapshot_iri)
+    store.register(source, payload)
+    store.ingest(*key, reader)
+    with sqlite3.connect(path) as db:
+        db.execute("UPDATE sosa_drift_snapshot SET graph_nt='conflicting'")
+    with pytest.raises(DriftGraphConflict):
+        store.ingest(*key, reader)
+    with sqlite3.connect(path) as db:
+        assert db.execute("SELECT graph_nt FROM sosa_drift_snapshot").fetchone() == ("conflicting",)
+
+
+def test_drift_store_bad_measurement_not_published(tmp_path):
+    payload, source, reader = drift_input(**{"drift:psiScore": -1})
+    store = SqliteDriftStore(tmp_path / "drift.sqlite")
+    key = (source.record_iri, source.snapshot_iri)
+    store.register(source, payload)
+    with pytest.raises(ValueError):
+        store.ingest(*key, reader)
+    with pytest.raises(PermissionError):
+        store.read_graph(*key, reader)

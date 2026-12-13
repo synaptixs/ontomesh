@@ -96,7 +96,7 @@ jobs:
           ONTOMESH_SOSA_FIXTURE_OUT: sosa-evidence/synthetic
         run: |
           mkdir -p sosa-evidence
-          python -m pytest -q tests/test_sosa_ssn_preflight.py tests/test_sosa_profiles.py --strict-markers --junitxml=sosa-evidence/junit.xml --cov=src.sosa_profile --cov=src.sosa_projection --cov=src.sosa_drift_adapter --cov-branch --cov-report=term-missing --cov-report=json:sosa-evidence/coverage.json
+          python -m pytest -q tests/test_sosa_ssn_preflight.py tests/test_sosa_profiles.py --strict-markers --junitxml=sosa-evidence/junit.xml --cov=src.sosa_profile --cov=src.sosa_projection --cov=src.sosa_drift_adapter --cov=src.sosa_drift_store --cov-branch --cov-report=term-missing --cov-report=json:sosa-evidence/coverage.json
       - name: Enforce coverage and reject skipped tests
         run: |
           python - <<'PY'
@@ -108,14 +108,14 @@ jobs:
           print(f"line={line:.2f}% branch={branch:.2f}%")
           if line < 95 or branch < 90:
               raise SystemExit("SOSA coverage below mandatory threshold")
-          for path, detail in json.load(open("sosa-evidence/coverage.json"))["files"].items():
-              if path.endswith("sosa_drift_adapter.py"):
-                  s = detail["summary"]
-                  if 100*s["covered_lines"]/s["num_statements"] < 95 or 100*s["covered_branches"]/s["num_branches"] < 90:
-                      raise SystemExit("Drift adapter coverage below mandatory threshold")
-                  break
-          else:
-              raise SystemExit("Missing drift adapter coverage")
+          files = json.load(open("sosa-evidence/coverage.json"))["files"]
+          for module in ("sosa_drift_adapter.py", "sosa_drift_store.py"):
+              matches = [d["summary"] for path, d in files.items() if path.endswith(module)]
+              if len(matches) != 1:
+                  raise SystemExit(f"Missing or ambiguous coverage: {module}")
+              s = matches[0]
+              if 100*s["covered_lines"]/s["num_statements"] < 95 or 100*s["covered_branches"]/s["num_branches"] < 90:
+                  raise SystemExit(f"{module} coverage below mandatory threshold")
           cases = ET.parse("sosa-evidence/junit.xml").findall(".//testcase")
           if not cases or any(c.find("skipped") is not None for c in cases):
               raise SystemExit("missing or skipped mandatory test")

@@ -140,3 +140,29 @@ revocation enforcement and audited identities. It must not interpret user
 IRIs as file paths or fetch arbitrary URLs. Persistence, graph immutability,
 query authorization and federation remain separate work; graph ACL metadata
 alone is not authorization.
+
+
+## Transactional SQLite reference backend (opt-in)
+
+`src.sosa_drift_store.SqliteDriftStore` uses a server-owned file-backed
+SQLite database with an isolated table. Trusted `register` verifies exact
+payload bytes and stores immutable catalogue metadata; identical replay is
+a no-op, conflicting metadata is rejected. `ingest` resolves policy before
+selecting payload bytes, projects the observation and writes sorted
+N-Triples and named-graph identity in a single transaction. `read_graph`
+authorizes against the same catalogue before fetching graph bytes.
+`revoke` permanently disables both ingestion and graph retrieval for that
+tenant/record/snapshot; replay cannot reactivate it. Revocation cannot
+recall already-released detached graphs.
+
+The reference backend serializes operations with BEGIN IMMEDIATE and uses
+parameterized SQL. It requires a trusted database path and server-only
+registration/revocation; it is not an HTTP authorization layer, distributed
+store, policy administration service or live triple-store connector.
+The database is trusted and not protected from privileged out-of-band writes.
+Existing legacy storage is unchanged. Tests use synthetic data and a real
+temporary SQLite file, including reopen, isolation, deterministic replay,
+authorization, conflict and injected transaction rollback tests.
+PostgreSQL integration, graph query/federation enforcement, granular ACL
+updates, audit retention, encryption and production-scale validation remain
+future work.
