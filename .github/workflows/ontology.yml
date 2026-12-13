@@ -87,6 +87,7 @@ jobs:
       - name: Run strict profile tests and coverage
         env:
           ONTOMESH_SOSA_BASELINE: generated-baseline/ontology
+          ONTOMESH_SOSA_FIXTURE_OUT: sosa-evidence/synthetic
         run: |
           mkdir -p sosa-evidence
           python -m pytest -q tests/test_sosa_ssn_preflight.py tests/test_sosa_profiles.py --strict-markers --junitxml=sosa-evidence/junit.xml --cov=src.sosa_profile --cov=src.sosa_projection --cov-branch --cov-report=term-missing --cov-report=json:sosa-evidence/coverage.json
@@ -117,6 +118,97 @@ jobs:
         with:
           name: sosa-profile-${{ matrix.python }}
           path: sosa-evidence/
+          if-no-files-found: error
+
+  # Compare full documented pytest suite against the PR base, with identical
+  # test selection. Existing debt is reported, never silently called a pass.
+  full-python-regression:
+    name: Full Python regression comparison
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    needs: generate
+    timeout-minutes: 35
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: candidate
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: baseline
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - uses: actions/download-artifact@v4
+        with:
+          name: ontology-artifacts
+          path: generated-baseline
+      - name: Run documented suite against base and candidate
+        env:
+          ONTOMESH_SOSA_BASELINE: ${{ github.workspace }}/generated-baseline/ontology
+        run: |
+          set -eu
+          mkdir -p regression-evidence
+          for side in baseline candidate; do
+            (
+              cd "$side"
+              python -m venv .regression-venv
+              .regression-venv/bin/python -m pip install -e '.[wizard,test]'
+              .regression-venv/bin/python -m pip freeze > "../regression-evidence/$side-dependencies.txt"
+              git rev-parse HEAD > "../regression-evidence/$side-sha.txt"
+              code=0
+              .regression-venv/bin/python -m pytest tests/ -q \
+                --ignore=tests/test_postgres_backend.py \
+                --ignore=tests/test_events_bus_redis.py \
+                --junitxml="../regression-evidence/$side.xml" || code=$?
+              printf '%s\n' "$code" > "../regression-evidence/$side-exit.txt"
+              # 1 = test failures; compare below. Collection/internal errors
+              # and empty suites cannot be accepted as historical debt.
+              test "$code" -le 1
+            )
+          done
+      - name: Reject newly failing, missing or skipped tests
+        run: |
+          python - <<'PY'
+          import json
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+          root = Path("regression-evidence")
+          def cases(side):
+              result = {}
+              for c in ET.parse(root / f"{side}.xml").findall(".//testcase"):
+                  key = c.get("classname", "") + "::" + c.get("name", "")
+                  status = next((x for x in ("error","failure","skipped") if c.find(x) is not None), "pass")
+                  if key in result:
+                      raise SystemExit(f"duplicate test identity: {key}")
+                  result[key] = status
+              if not result:
+                  raise SystemExit(f"empty test suite: {side}")
+              return result
+          a, b = cases("baseline"), cases("candidate")
+          missing = sorted(set(a)-set(b))
+          regressions = sorted(k for k,v in b.items() if v != "pass" and (k not in a or a[k] != v))
+          from collections import Counter
+          report = dict(baseline=dict(Counter(a.values())),candidate=dict(Counter(b.values())),
+                        missing=missing,new_regressions=regressions,
+                        baseline_nonpassing={k:v for k,v in a.items() if v!="pass"},
+                        candidate_nonpassing={k:v for k,v in b.items() if v!="pass"},
+                        exclusions=["tests/test_postgres_backend.py","tests/test_events_bus_redis.py"])
+          (root/"comparison.json").write_text(json.dumps(report,indent=2,sort_keys=True))
+          print(json.dumps(report,indent=2))
+          if missing or regressions:
+              raise SystemExit("Python regression gate failed")
+          PY
+      - name: Upload full regression evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: full-python-regression
+          path: regression-evidence/
           if-no-files-found: error
 
   # ── Stage 1b: Artifact quality ratchet ───────────────────────────────────
