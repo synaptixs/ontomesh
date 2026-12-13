@@ -20,3 +20,5 @@
 # CI / testing — kept here so a single `pip install -r requirements.txt`
 # in CI gets the test runner without an extras flag.
 pytest>=8.2.2
+pytest-cov>=6.0
+hypothesis>=6.100
