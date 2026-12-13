@@ -152,7 +152,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: "3.12"
       - uses: actions/download-artifact@v4
         with:
           name: ontology-artifacts
@@ -167,7 +167,7 @@ jobs:
             (
               cd "$side"
               python -m venv .regression-venv
-              .regression-venv/bin/python -m pip install -e '.[wizard,test]'
+              .regression-venv/bin/python -m pip install -e '.[wizard,test,mining,drift,ollama]' 'pytest-cov>=6.0' 'hypothesis>=6.100'
               .regression-venv/bin/python -m pip freeze > "../regression-evidence/$side-dependencies.txt"
               git rev-parse HEAD > "../regression-evidence/$side-sha.txt"
               code=0
