@@ -131,7 +131,7 @@ neptune  = ["boto3>=1.35.0"]
 redis = ["redis>=5.0.0"]
 
 # ── Testing ──────────────────────────────────────────────────────────────
-test     = ["pytest>=8.2.2"]
+test     = ["pytest>=8.2.2", "pytest-cov>=6.0", "hypothesis>=6.100"]
 
 # ── Convenience aggregate ────────────────────────────────────────────────
 all = [
@@ -160,6 +160,8 @@ all = [
     "boto3>=1.35.0",
     # test
     "pytest>=8.2.2",
+    "pytest-cov>=6.0",
+    "hypothesis>=6.100",
 ]
 
 [project.scripts]
