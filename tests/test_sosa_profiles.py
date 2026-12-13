@@ -314,3 +314,30 @@ def test_collection_invalid(case):
         collection = str(EX.record)
     with pytest.raises(ValueError):
         collect_observations(g,collection,members)
+
+
+def test_profile_cli(tmp_path,monkeypatch):
+    from src.sosa_profile import main
+    source = tmp_path / "source"
+    source_files(source)
+    out = tmp_path / "output"
+    monkeypatch.setattr("sys.argv",["sosa_profile","--source",str(source),"--out",str(out)])
+    main()
+    assert json.loads((out / "manifest.json").read_text())["profile"] == "sosa2023-experimental"
+
+
+@pytest.mark.parametrize("iri",["https://example.org/x\\y","https://example.org/<bad>","https://example.org/line\nfeed","urn:"])
+def test_unsafe_iri_rejected(iri):
+    with pytest.raises(ValueError):
+        project_observation(evidence(feature=iri))
+
+
+def test_collection_iri_validation():
+    g = project_observation(evidence())
+    with pytest.raises(ValueError):
+        collect_observations(g,"relative",[str(only_obs(g))])
+
+
+def test_urn_valid():
+    g = project_observation(evidence(sensor="urn:example:sensor:42"))
+    assert (only_obs(g),SOSA.madeBySensor,URIRef("urn:example:sensor:42")) in g
