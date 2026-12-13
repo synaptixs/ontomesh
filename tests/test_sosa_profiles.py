@@ -16,7 +16,7 @@ from rdflib import Graph, Namespace, Literal, URIRef
 from rdflib.namespace import RDF, OWL, SKOS, XSD, PROV
 
 from src.sosa_profile import ENT, SID, SOSA, SSN, DISCOVERY_RULES, export_profile
-from src.sosa_projection import DQV, TIME, LOCAL, ObservationEvidence, project_observation, collect_observations
+from src.sosa_projection import DQV, TIME, LOCAL, ObservationEvidence, project_observation, collect_observations, project_system_capability
 
 EX = Namespace("https://example.org/synthetic-sosa/")
 NOW = datetime(2026, 12, 13, 15, tzinfo=timezone.utc)
@@ -65,6 +65,13 @@ ex:QualityShape a sh:NodeShape ; sh:targetObjectsOf sosa:resultQuality ;
   sh:property [ sh:path sosa:qualityOf ; sh:minCount 1 ; sh:maxCount 1 ; sh:class sosa:Observation ] .
 ex:CollectionShape a sh:NodeShape ; sh:targetClass sosa:ObservationCollection ;
   sh:property [ sh:path sosa:hasMember ; sh:minCount 1 ; sh:class sosa:Observation ] .
+ex:SystemShape a sh:NodeShape ; sh:targetSubjectsOf sosa:hasSystemCapability ;
+  sh:class sosa:System ;
+  sh:property [ sh:path sosa:hasSystemCapability ; sh:minCount 1 ; sh:class sosa:ObservationCollection ] ;
+  sh:property [ sh:path sosa:hasOperatingConditions ; sh:minCount 1 ; sh:class sosa:OperatingConditions ] .
+ex:ValidityShape a sh:NodeShape ; sh:targetSubjectsOf sosa:hasValidityContext ;
+  sh:class sosa:ObservationCollection ;
+  sh:property [ sh:path sosa:hasValidityContext ; sh:minCount 1 ; sh:class sosa:ObservationCollection ] .
 """
 
 
@@ -341,3 +348,107 @@ def test_collection_iri_validation():
 def test_urn_valid():
     g = project_observation(evidence(sensor="urn:example:sensor:42"))
     assert (only_obs(g),SOSA.madeBySensor,URIRef("urn:example:sensor:42")) in g
+
+
+def system_evidence():
+    g = project_observation(quality_evidence(feature=str(EX.system), result=Decimal("1250"),
+                                             result_unit=str(EX.requestsPerSecond)),
+                            enable_quality=True)
+    capability = only_obs(g)
+    conditions_graph = project_observation(evidence(source_record=str(EX.loadRecord),
+                                         execution_key="load-1", feature=str(EX.environment),
+                                         observed_property=str(EX.concurrentSessions),
+                                         result=Decimal("500"), result_unit=str(EX.sessions)))
+    condition = only_obs(conditions_graph)
+    g += conditions_graph
+    g.add((EX.system,RDF.type,SOSA.System))
+    g.add((EX.profile,RDF.type,ENT.NetworkSliceProfile))
+    params = dict(system_id=str(EX.system),profile_id=str(EX.profile),
+                  capability_id=str(EX.capabilities),conditions_id=str(EX.conditions),
+                  capability_members=[str(capability)],condition_members=[str(condition)],
+                  condition_kind="normal",enable_systems=True)
+    return g, capability, condition, params
+
+
+@pytest.mark.parametrize("kind", ["normal","suboptimal"])
+def test_system_capability_positive(kind):
+    g, capability, condition, params = system_evidence()
+    params["condition_kind"] = kind
+    before = set(g)
+    projection = project_system_capability(g,**params)
+    assert set(g) == before
+    assert (EX.profile,ENT.describesSystem,EX.system) in projection
+    assert (EX.profile,RDF.type,SOSA.System) not in projection
+    g += projection
+    assert (EX.system,SOSA.hasSystemCapability,EX.capabilities) in g
+    assert (EX.system,SOSA.hasOperatingConditions,EX.conditions) in g
+    assert (EX.capabilities,SOSA.hasValidityContext,EX.conditions) in g
+    assert (EX.conditions,RDF.type,SOSA.NormalOperatingConditions if kind == "normal"
+            else SOSA.SuboptimalOperatingConditions) in g
+    ok, report = conforms(g)
+    assert ok, report
+    rows = list(g.query("""SELECT ?capacity ?load WHERE {
+        ?system <http://www.w3.org/ns/sosa/hasSystemCapability> ?c .
+        ?c <http://www.w3.org/ns/sosa/hasValidityContext> ?ctx ;
+           <http://www.w3.org/ns/sosa/hasMember> ?co .
+        ?ctx <http://www.w3.org/ns/sosa/hasMember> ?lo .
+        ?co <http://www.w3.org/ns/sosa/hasSimpleResult> ?capacity .
+        ?lo <http://www.w3.org/ns/sosa/hasSimpleResult> ?load .
+    }"""))
+    assert len(rows) == 1
+    assert tuple(value.toPython() for value in rows[0]) == (Decimal("1250"),Decimal("500"))
+
+
+@pytest.mark.parametrize("case",["disabled","same-id","bad-kind","no-template","no-system",
+                                 "overlap","unknown-member","empty-context","no-result",
+                                 "bad-result","wrong-datatype","no-time","bad-time",
+                                 "no-property","wrong-feature"])
+def test_system_capability_invalid(case):
+    g,cap,ctx,params = system_evidence()
+    if case == "disabled": params["enable_systems"] = False
+    elif case == "same-id": params["system_id"] = params["profile_id"]
+    elif case == "bad-kind": params["condition_kind"] = "unknown"
+    elif case == "no-template": g.remove((EX.profile,RDF.type,ENT.NetworkSliceProfile))
+    elif case == "no-system": g.remove((EX.system,RDF.type,SOSA.System))
+    elif case == "overlap": params["condition_members"] = [str(cap)]
+    elif case == "unknown-member": params["capability_members"] = [str(EX.unknown)]
+    elif case == "empty-context": params["condition_members"] = []
+    elif case == "no-result": g.remove((cap,SOSA.hasSimpleResult,None))
+    elif case == "bad-result": g.set((cap,SOSA.hasSimpleResult,EX.target))
+    elif case == "wrong-datatype": g.set((cap,SOSA.hasSimpleResult,Literal("1250")))
+    elif case == "no-time": g.remove((cap,SOSA.resultTime,None))
+    elif case == "bad-time": g.set((cap,SOSA.resultTime,Literal("not a timestamp")))
+    elif case == "no-property": g.remove((cap,SOSA.observedProperty,None))
+    elif case == "wrong-feature": g.set((cap,SOSA.hasFeatureOfInterest,EX.profile))
+    before = set(g)
+    with pytest.raises(ValueError):
+        project_system_capability(g,**params)
+    assert set(g) == before
+
+
+@pytest.mark.parametrize("case", ["missing-capability-member","wrong-context-class","wrong-system-type"])
+def test_capability_shacl_negative(case):
+    g,cap,ctx,params = system_evidence()
+    g += project_system_capability(g,**params)
+    if case == "missing-capability-member":
+        g.remove((EX.capabilities,SOSA.hasMember,None))
+    elif case == "wrong-context-class":
+        g.remove((EX.conditions,RDF.type,SOSA.OperatingConditions))
+    else:
+        g.remove((EX.system,RDF.type,SOSA.System))
+    assert not conforms(g)[0]
+
+
+def test_export_synthetic_w3c_evidence(tmp_path):
+    g,cap,ctx,params = system_evidence()
+    g += project_system_capability(g,**params)
+    ok, report = conforms(g)
+    assert ok, report
+    # Write only explicitly designated CI evidence, never source/customer data.
+    target = Path(os.environ.get("ONTOMESH_SOSA_FIXTURE_OUT", str(tmp_path)))
+    target.mkdir(parents=True,exist_ok=True)
+    (target / "synthetic-system.ttl").write_text(
+        "\n".join(sorted(g.serialize(format="nt").splitlines())) + "\n", encoding="utf-8")
+    (target / "application-shapes.ttl").write_text(SHAPES,encoding="utf-8")
+    parsed = Graph().parse(target / "synthetic-system.ttl", format="turtle")
+    assert set(g) == set(parsed)
