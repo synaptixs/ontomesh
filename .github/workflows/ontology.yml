@@ -10,6 +10,9 @@ on:
       - "tests/sparql/**.sparql"
       - "tests/test_sosa_ssn_preflight.py"
       - "tests/test_sosa_profiles.py"
+      - "tests/fixtures/sosa2023/**"
+      - "scripts/validate_sosa_vocabulary.py"
+      - "requirements.txt"
       - "pyproject.toml"
       - ".github/workflows/ontology.yml"
   push:
@@ -112,6 +115,13 @@ jobs:
           git rev-parse HEAD > sosa-evidence/checkout-sha.txt
       - name: Export isolated modern profile
         run: python -m src.sosa_profile --source generated-baseline/ontology --out sosa-evidence/modern
+      - name: Verify locked upstream vocabulary and offline OWL-RL closure
+        run: |
+          python scripts/validate_sosa_vocabulary.py \
+            --lock tests/fixtures/sosa2023/vocabulary-lock.json \
+            --fixture sosa-evidence/synthetic/synthetic-system.ttl \
+            --discovery sosa-evidence/modern/discovery-sosa2023.ttl \
+            --report sosa-evidence/vocabulary-validation.json --download
       - name: Upload strict test evidence
         if: always()
         uses: actions/upload-artifact@v4
