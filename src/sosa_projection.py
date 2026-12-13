@@ -146,3 +146,61 @@ def collect_observations(graph: Graph, collection_id: str, members: list[str]) -
         result.add((collection, SOSA.hasMember, member))
         result.add((member, SOSA.isMemberOf, collection))
     return result
+
+
+def project_system_capability(graph: Graph, *, system_id: str, profile_id: str,
+                              capability_id: str, conditions_id: str,
+                              capability_members: list[str],
+                              condition_members: list[str],
+                              condition_kind: str,
+                              enable_systems: bool = False) -> Graph:
+    """Build an opt-in, measured capability/operating-context graph.
+
+    The caller must establish the system identity and the validity context.
+    This application profile accepts numeric observations, not SLA targets.
+    The source graph is not modified; returned triples refer to existing evidence.
+    """
+    if not enable_systems:
+        raise ValueError("experimental systems module not enabled")
+    system, profile, capability, conditions = map(
+        _iri, (system_id, profile_id, capability_id, conditions_id))
+    if len({system, profile, capability, conditions}) != 4:
+        raise ValueError("system, template and collections must be distinct")
+    if condition_kind not in ("normal", "suboptimal"):
+        raise ValueError("explicit normal or suboptimal conditions required")
+    if (profile, RDF.type, ENT.NetworkSliceProfile) not in graph:
+        raise ValueError("declared network slice template required")
+    if (system, RDF.type, SOSA.System) not in graph:
+        raise ValueError("explicit deployed system identity required")
+    # The same observation may be usable in different contexts, but this
+    # narrow application profile deliberately requires independent evidence.
+    if set(capability_members) & set(condition_members):
+        raise ValueError("capability and operating evidence must be distinct")
+    cap = collect_observations(graph, capability_id, capability_members)
+    ctx = collect_observations(graph, conditions_id, condition_members)
+    for member in capability_members + condition_members:
+        obs = _iri(member)
+        values = list(graph.objects(obs, SOSA.hasSimpleResult))
+        times = list(graph.objects(obs, SOSA.resultTime))
+        properties = list(graph.objects(obs, SOSA.observedProperty))
+        if (len(values) != 1 or not isinstance(values[0], Literal)
+                or values[0].datatype != XSD.decimal):
+            raise ValueError("measured numeric result required")
+        _decimal(values[0].toPython())
+        if len(times) != 1 or not isinstance(times[0], Literal):
+            raise ValueError("measurement completion time required")
+        _date(times[0].toPython())
+        if len(properties) != 1 or (properties[0], RDF.type, SOSA.Property) not in graph:
+            raise ValueError("explicit measured property required")
+        if member in capability_members and set(
+                graph.objects(obs, SOSA.hasFeatureOfInterest)) != {system}:
+            raise ValueError("capability observations must concern the deployed system")
+    result = cap + ctx
+    result.add((profile, ENT.describesSystem, system))
+    result.add((system, SOSA.hasSystemCapability, capability))
+    result.add((system, SOSA.hasOperatingConditions, conditions))
+    result.add((capability, SOSA.hasValidityContext, conditions))
+    result.add((conditions, RDF.type, SOSA.OperatingConditions))
+    result.add((conditions, RDF.type, SOSA.NormalOperatingConditions
+                if condition_kind == "normal" else SOSA.SuboptimalOperatingConditions))
+    return result
