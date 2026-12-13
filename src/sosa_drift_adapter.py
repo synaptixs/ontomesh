@@ -10,6 +10,7 @@ from datetime import datetime
 from decimal import Decimal, InvalidOperation
 import hashlib
 import json
+from typing import Callable
 
 from rdflib import Graph, Literal
 from rdflib.namespace import RDF, PROV
@@ -61,6 +62,43 @@ def _unique_object(pairs):
     return result
 
 
+def _authorize(source: DriftSource, reader: DriftReader) -> None:
+    if (not source.tenant or reader.tenant != source.tenant
+            or not reader.principal or reader.principal not in source.readers
+            or source.sensitivity_tier not in _TIERS or reader.clearance not in _TIERS
+            or _TIERS[reader.clearance] < _TIERS[source.sensitivity_tier]):
+        raise PermissionError("drift source access denied")
+
+
+def ingest_drift_psi(
+    record_iri: str,
+    snapshot_iri: str,
+    reader: DriftReader,
+    *,
+    resolve_source: Callable[[str, str, str], DriftSource | None],
+    read_record: Callable[[DriftSource], bytes],
+) -> Graph:
+    """Resolve trusted catalogue metadata before fetching any record bytes.
+
+    The resolver takes (tenant, record IRI, snapshot IRI); both callbacks
+    are server-owned, not supplied by the caller of an HTTP endpoint.
+    Missing and inaccessible entries share the same denial response.
+    The catalogue must return an immutable, request-consistent metadata
+    snapshot. A backend must bound reads and implement revocation at its
+    own access boundary. This function does not persist or publish graphs.
+    """
+    if not reader.tenant or not reader.principal or reader.clearance not in _TIERS:
+        raise PermissionError("drift source access denied")
+    _iri(record_iri)
+    _iri(snapshot_iri)
+    source = resolve_source(reader.tenant, record_iri, snapshot_iri)
+    if (source is None or source.record_iri != record_iri
+            or source.snapshot_iri != snapshot_iri):
+        raise PermissionError("drift source access denied")
+    _authorize(source, reader)
+    return project_drift_psi(read_record(source), source, reader)
+
+
 def project_drift_psi(payload: bytes, source: DriftSource, reader: DriftReader) -> Graph:
     """Project only measured PSI; do not infer missing sensor, time or unit.
 
@@ -68,11 +106,7 @@ def project_drift_psi(payload: bytes, source: DriftSource, reader: DriftReader) 
     @id (which DriftEnricher uses for the monitored entity). prov:atTime in the
     report is enrichment time, not necessarily measurement completion.
     """
-    if (not source.tenant or reader.tenant != source.tenant
-            or not reader.principal or reader.principal not in source.readers
-            or source.sensitivity_tier not in _TIERS or reader.clearance not in _TIERS
-            or _TIERS[reader.clearance] < _TIERS[source.sensitivity_tier]):
-        raise PermissionError("drift source access denied")
+    _authorize(source, reader)
     if not isinstance(payload, bytes) or not 0 < len(payload) <= _MAX_BYTES:
         raise ValueError("bounded JSONL record bytes required")
     if hashlib.sha256(payload).hexdigest() != source.sha256:

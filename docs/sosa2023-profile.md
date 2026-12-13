@@ -118,3 +118,25 @@ parser overflow is rejected. A mandatory test exercises the actual
 DriftEnricher JSONL writer with a synthetic report, including the newline
 in the trusted digest. It does not require or exercise the optional live
 monitor or a production source catalogue.
+
+
+## Trusted catalogue ingestion boundary
+
+`ingest_drift_psi(record_iri, snapshot_iri, reader, resolve_source=...,
+read_record=...)` is the opt-in orchestration boundary for a server-owned
+source catalogue and byte store. Catalogue lookup is scoped to the resolved
+reader tenant and both immutable identifiers; missing and mismatched entries
+are denied before invoking the byte store. The catalogue entry is checked
+against reader identity, allowlist and clearance before reading and the
+existing projector then verifies the exact bytes and repeats authorization.
+A fixture exercises a filesystem-backed synthetic snapshot and tampering;
+negative tests assert that unauthorized or invalid lookup requests never read
+source bytes.
+
+The resolver and byte reader are trusted server dependencies, not request
+parameters. This is an integration interface, not a deployed catalogue:
+a backend must supply atomic/request-consistent metadata, bounded reads,
+revocation enforcement and audited identities. It must not interpret user
+IRIs as file paths or fetch arbitrary URLs. Persistence, graph immutability,
+query authorization and federation remain separate work; graph ACL metadata
+alone is not authorization.

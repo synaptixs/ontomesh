@@ -613,3 +613,93 @@ def test_drift_enricher_actual_jsonl_contract(tmp_path):
     assert set(graph) == set(project_drift_psi(payload, source, reader))
     with pytest.raises(ValueError, match="digest"):
         project_drift_psi(payload.rstrip(b"\n"), source, reader)
+
+
+# A server-owned catalogue and reader are required at the ingestion boundary.
+from src.sosa_drift_adapter import ingest_drift_psi
+
+
+def test_ingest_drift_catalogue_exact_record_and_snapshot(tmp_path):
+    payload, source, reader = drift_input()
+    file = tmp_path / "snapshot.jsonl"
+    file.write_bytes(payload)
+    calls = []
+
+    def resolve(tenant, record, snapshot):
+        calls.append(("resolve", tenant, record, snapshot))
+        return source
+
+    def read(entry):
+        assert entry is source
+        calls.append(("read", entry.sha256))
+        return file.read_bytes()
+
+    graph = ingest_drift_psi(source.record_iri, source.snapshot_iri, reader,
+                             resolve_source=resolve, read_record=read)
+    expected = project_drift_psi(payload, source, reader)
+    assert graph.identifier == expected.identifier and set(graph) == set(expected)
+    assert calls == [("resolve", reader.tenant, source.record_iri, source.snapshot_iri),
+                     ("read", source.sha256)]
+    # A changed immutable snapshot must not pass the trusted digest gate.
+    file.write_bytes(payload + b" ")
+    with pytest.raises(ValueError, match="digest"):
+        ingest_drift_psi(source.record_iri, source.snapshot_iri, reader,
+                         resolve_source=resolve, read_record=read)
+
+
+@pytest.mark.parametrize("case", ["missing", "wrong-record", "wrong-snapshot",
+                                  "wrong-tenant", "not-reader", "clearance"])
+def test_ingest_drift_denies_before_record_read(case):
+    _, source, reader = drift_input()
+    requested = source
+    if case == "missing":
+        source = None
+    elif case == "wrong-record":
+        source = replace(source, record_iri=str(EX.other))
+    elif case == "wrong-snapshot":
+        source = replace(source, snapshot_iri=str(EX.other))
+    elif case == "wrong-tenant":
+        source = replace(source, tenant="tenant-b")
+    elif case == "not-reader":
+        reader = replace(reader, principal="attacker")
+    elif case == "clearance":
+        reader = replace(reader, clearance="Internal")
+
+    def resolve(tenant, record, snapshot):
+        assert (tenant, record, snapshot) == (reader.tenant, requested.record_iri,
+                                              requested.snapshot_iri)
+        return source
+
+    def forbidden_read(entry):
+        pytest.fail("denied source bytes must never be fetched")
+
+    with pytest.raises(PermissionError, match="^drift source access denied$"):
+        ingest_drift_psi(requested.record_iri, requested.snapshot_iri, reader,
+                         resolve_source=resolve, read_record=forbidden_read)
+
+
+@pytest.mark.parametrize("change", [{"tenant": ""}, {"principal": ""},
+                                     {"clearance": "unknown"}])
+def test_ingest_drift_rejects_invalid_reader_before_lookup(change):
+    _, source, reader = drift_input()
+
+    def forbidden(*args):
+        pytest.fail("invalid identity must not call catalogue or byte store")
+
+    with pytest.raises(PermissionError, match="^drift source access denied$"):
+        ingest_drift_psi(source.record_iri, source.snapshot_iri, replace(reader, **change),
+                         resolve_source=forbidden, read_record=forbidden)
+
+
+@pytest.mark.parametrize("field", ["record_iri", "snapshot_iri"])
+def test_ingest_drift_rejects_invalid_lookup_iri(field):
+    _, source, reader = drift_input()
+    lookup = dict(record_iri=source.record_iri, snapshot_iri=source.snapshot_iri)
+    lookup[field] = "relative"
+
+    def forbidden(*args):
+        pytest.fail("invalid IRI must not call catalogue or byte store")
+
+    with pytest.raises(ValueError):
+        ingest_drift_psi(**lookup, reader=reader, resolve_source=forbidden,
+                         read_record=forbidden)
