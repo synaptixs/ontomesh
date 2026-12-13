@@ -452,3 +452,118 @@ def test_export_synthetic_w3c_evidence(tmp_path):
     (target / "application-shapes.ttl").write_text(SHAPES,encoding="utf-8")
     parsed = Graph().parse(target / "synthetic-system.ttl", format="turtle")
     assert set(g) == set(parsed)
+
+
+# Drift adapter fixtures follow runtime/drift/enricher.py's actual JSONL
+# contract. They are synthetic, not evidence from a deployed monitor.
+from src.sosa_drift_adapter import DriftSource, DriftReader, project_drift_psi
+import hashlib
+
+
+def drift_input(**changes):
+    report = {"@id": str(EX.feature), "prov:wasGeneratedBy": str(EX.run),
+              "prov:hadPrimarySource": str(EX.baseline), "drift:psiScore": 0.42,
+              "prov:atTime": "2026-12-13T16:00:00Z",
+              "@context": "https://example.invalid/do-not-fetch",
+              "sensitivity_tier": "Public", "allowedReaders": ["attacker"]}
+    report.update(changes)
+    payload = json.dumps(report).encode()
+    source = DriftSource("tenant-a", frozenset({"alice", "bob"}), "Confidential",
+                         str(EX.record), str(EX.snapshot), hashlib.sha256(payload).hexdigest(),
+                         str(EX.feature), str(EX.run), str(EX.baseline), str(EX.sensor),
+                         str(EX.procedure), str(EX.dimensionless), NOW)
+    return payload, source, DriftReader("tenant-a", "alice", "Restricted")
+
+
+def test_drift_adapter_provenance_acl_and_shacl():
+    payload, source, reader = drift_input()
+    g = project_drift_psi(payload, source, reader)
+    obs = only_obs(g)
+    assert g.value(obs, SOSA.hasSimpleResult).toPython() == Decimal("0.42")
+    assert g.value(obs, SOSA.resultTime).toPython() == NOW
+    assert (obs, PROV.wasDerivedFrom, EX.record) in g
+    assert (obs, PROV.wasGeneratedBy, EX.run) in g
+    assert (EX.run, PROV.used, EX.baseline) in g
+    assert (obs, LOCAL.sourceSnapshot, EX.snapshot) in g
+    assert (EX.record, LOCAL.sourceSha256, Literal(source.sha256)) in g
+    assert (g.identifier, LOCAL.tenant, Literal("tenant-a")) in g
+    assert (g.identifier, LOCAL.sensitivityTier, Literal("Confidential")) in g
+    assert set(g.objects(g.identifier, LOCAL.allowedReader)) == {Literal("alice"), Literal("bob")}
+    assert (EX.feature, RDF.type, SOSA.Sensor) not in g
+    assert conforms(g)[0]
+    assert len(list(g.query("SELECT ?v WHERE { ?o <http://www.w3.org/ns/sosa/hasSimpleResult> ?v }"))) == 1
+    replay = project_drift_psi(payload, source, reader)
+    assert g.identifier == replay.identifier and set(g) == set(replay)
+    other = project_drift_psi(payload, replace(source, tenant="tenant-b"),
+                              replace(reader, tenant="tenant-b"))
+    assert other.identifier != g.identifier and only_obs(other) != obs
+    new_snapshot = project_drift_psi(payload, replace(source, snapshot_iri=str(EX.snapshot2)), reader)
+    assert new_snapshot.identifier != g.identifier and only_obs(new_snapshot) == obs
+
+
+@pytest.mark.parametrize("change", [
+    {"tenant": "tenant-b"}, {"principal": ""}, {"principal": "attacker"},
+    {"clearance": "Internal"}, {"clearance": "unknown"},
+])
+def test_drift_reader_denied_before_payload_parsing(change):
+    _, source, reader = drift_input()
+    with pytest.raises(PermissionError):
+        project_drift_psi(b"invalid JSON", source, replace(reader, **change))
+
+
+@pytest.mark.parametrize("change", [
+    {"tenant": ""}, {"readers": frozenset()}, {"sensitivity_tier": "unknown"},
+])
+def test_drift_source_acl_invalid(change):
+    payload, source, reader = drift_input()
+    with pytest.raises(PermissionError):
+        project_drift_psi(payload, replace(source, **change), reader)
+
+
+@pytest.mark.parametrize("payload", [None, b"", b"x" * (1024 * 1024 + 1)])
+def test_drift_payload_bounds(payload):
+    _, source, reader = drift_input()
+    with pytest.raises(ValueError):
+        project_drift_psi(payload, source, reader)
+
+
+def test_drift_digest_mismatch():
+    payload, source, reader = drift_input()
+    with pytest.raises(ValueError, match="digest"):
+        project_drift_psi(payload + b" ", source, reader)
+
+
+@pytest.mark.parametrize("raw", [b"[]", b"{", b'{"x":1,"x":2}'])
+def test_drift_malformed_json(raw):
+    _, source, reader = drift_input()
+    with pytest.raises(ValueError):
+        project_drift_psi(raw, replace(source, sha256=hashlib.sha256(raw).hexdigest()), reader)
+
+
+@pytest.mark.parametrize("change", [
+    {"@id": str(EX.other)}, {"prov:wasGeneratedBy": str(EX.other)},
+    {"prov:hadPrimarySource": str(EX.other)}, {"drift:psiScore": None},
+    {"drift:psiScore": True}, {"drift:psiScore": "0.42"},
+    {"drift:psiScore": -1}, {"drift:psiScore": float("inf")},
+    {"drift:psiScore": float("nan")},
+])
+def test_drift_invalid_measurement(change):
+    payload, source, reader = drift_input(**change)
+    with pytest.raises(ValueError):
+        project_drift_psi(payload, source, reader)
+
+
+@pytest.mark.parametrize("change", [
+    {"record_iri": str(EX.feature)}, {"snapshot_iri": str(EX.record)},
+    {"completed_at": NOW.replace(tzinfo=None)}, {"sensor_iri": "relative"},
+])
+def test_drift_invalid_trusted_metadata(change):
+    payload, source, reader = drift_input()
+    with pytest.raises(ValueError):
+        project_drift_psi(payload, replace(source, **change), reader)
+
+
+def test_drift_zero_and_equal_clearance():
+    payload, source, reader = drift_input(**{"drift:psiScore": 0})
+    graph = project_drift_psi(payload, source, replace(reader, clearance="Confidential"))
+    assert graph.value(only_obs(graph), SOSA.hasSimpleResult).toPython() == Decimal(0)

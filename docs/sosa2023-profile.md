@@ -84,3 +84,27 @@ hasMember, isMemberOf, ObservingProcedure, hasSystemCapability,
 hasOperatingConditions, hasValidityContext, NormalOperatingConditions and
 SuboptimalOperatingConditions. The non-normative terms are experimental.
 Do not claim independent deployment evidence from a synthetic fixture.
+
+
+## Qualified drift JSONL adapter (opt-in)
+
+`src.sosa_drift_adapter.project_drift_psi` accepts exact bytes of one
+`DriftEnricher` JSONL record and a trusted `DriftSource` catalogue entry.
+The entry must be populated by an authorized source service with the record
+and snapshot IRIs, SHA-256 digest, actual completion time, sensor, procedure,
+unit, expected entity/run/baseline identifiers, tenant, sensitivity tier and
+reader allowlist. A separately server-resolved `DriftReader` is required.
+Access is denied before parsing when tenant, reader or clearance fails.
+Only top-level numeric PSI is supported; report-supplied ACLs, remote
+JSON-LD contexts and enrichment timestamps cannot establish authority.
+No legacy generator or default monitor behavior changes.
+
+The result is an isolated named graph with deterministic identity, explicit
+PROV-O links, source digest and graph-scoped ACL metadata. The caller must
+enforce the same policy at persistence, query, reasoning, export and federation
+boundaries; graph labels alone do not implement a secure store. Do not union
+graphs across tenants or treat this prototype as a production access-control
+system. The input limit is 1 MiB per record; larger or aggregate reports need
+a reviewed adapter. CI uses synthetic records shaped like the actual producer;
+no deployment claim is made. Actual monitor integration, snapshot catalogue
+and service-backed graph authorization are still pending.
