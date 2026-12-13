@@ -10,6 +10,9 @@ on:
       - "tests/sparql/**.sparql"
       - "tests/test_sosa_ssn_preflight.py"
       - "tests/test_sosa_profiles.py"
+      - "tests/test_postgres_backend.py"
+      - "tests/test_events_bus_redis.py"
+      - "wizard/ontologies_store.py"
       - "tests/fixtures/sosa2023/**"
       - "scripts/validate_sosa_vocabulary.py"
       - "requirements.txt"
@@ -219,6 +222,107 @@ jobs:
         with:
           name: full-python-regression
           path: regression-evidence/
+          if-no-files-found: error
+
+  # Mandatory live-service tests omitted from the historical Python comparison.
+  # Disposable runner-local services only; never use deployment credentials.
+  service-backed-regression:
+    name: PostgreSQL and Redis integration gate
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: test
+          POSTGRES_PASSWORD: test
+          POSTGRES_DB: test
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -U test -d test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+      redis:
+        image: redis:7
+        ports:
+          - 6379/tcp
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install service test dependencies
+        run: pip install -e '.[wizard,test,postgres,redis]'
+      - name: Run mandatory service suites
+        env:
+          ONTOMESH_TEST_PG_URL: postgresql://test:test@127.0.0.1:${{ job.services.postgres.ports[5432] }}/test
+          ONTOMESH_TEST_REDIS_URL: redis://127.0.0.1:${{ job.services.redis.ports[6379] }}/0
+        run: |
+          set -eu
+          mkdir -p service-evidence
+          git rev-parse HEAD > service-evidence/checkout-sha.txt
+          printf '%s\n' "${{ github.event.pull_request.head.sha }}" > service-evidence/pr-head-sha.txt
+          printf '%s\n' "$GITHUB_RUN_ID" > service-evidence/run-id.txt
+          python -m pip freeze > service-evidence/dependencies.txt
+          python - <<'PY'
+          import os
+          import psycopg
+          import redis
+          with psycopg.connect(os.environ["ONTOMESH_TEST_PG_URL"]) as conn:
+              assert conn.execute("SELECT 1").fetchone() == (1,)
+              pg_version = conn.execute("SHOW server_version").fetchone()[0]
+          with redis.Redis.from_url(os.environ["ONTOMESH_TEST_REDIS_URL"]) as client:
+              assert client.ping()
+              redis_version = client.info("server")["redis_version"]
+          from pathlib import Path
+          Path("service-evidence/service-versions.txt").write_text(
+              f"PostgreSQL {pg_version}\nRedis {redis_version}\n"
+          )
+          PY
+          python -m pytest -q tests/test_postgres_backend.py tests/test_events_bus_redis.py \
+            --strict-markers --junitxml=service-evidence/junit.xml
+      - name: Reject skipped, missing or nonpassing service tests
+        if: always()
+        run: |
+          python - <<'PY'
+          import json
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+          root = Path("service-evidence")
+          cases = ET.parse(root / "junit.xml").findall(".//testcase")
+          pg = [c for c in cases if c.get("classname", "").endswith("test_postgres_backend")]
+          live_pg = [c for c in pg if "[postgres]" in c.get("name", "")]
+          redis = [c for c in cases if c.get("classname", "").endswith("test_events_bus_redis")]
+          nonpassing = [
+              c.get("classname", "") + "::" + c.get("name", "")
+              for c in cases
+              if any(c.find(tag) is not None for tag in ("skipped", "failure", "error"))
+          ]
+          report = dict(total=len(cases), postgres_suite=len(pg), live_postgres=len(live_pg),
+                        redis_suite=len(redis), nonpassing=nonpassing)
+          (root / "summary.json").write_text(json.dumps(report, indent=2, sort_keys=True))
+          print(json.dumps(report, indent=2))
+          if not live_pg or not redis or nonpassing:
+              raise SystemExit("Live service tests missing, skipped or nonpassing")
+          PY
+      - name: Upload service test evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: service-backed-regression
+          path: service-evidence/
           if-no-files-found: error
 
   # ── Stage 1b: Artifact quality ratchet ───────────────────────────────────
