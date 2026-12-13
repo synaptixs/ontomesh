@@ -567,3 +567,49 @@ def test_drift_zero_and_equal_clearance():
     payload, source, reader = drift_input(**{"drift:psiScore": 0})
     graph = project_drift_psi(payload, source, replace(reader, clearance="Confidential"))
     assert graph.value(only_obs(graph), SOSA.hasSimpleResult).toPython() == Decimal(0)
+
+
+@pytest.mark.parametrize("number", ["1e1000000", "1e-1000000", "0e-1000000",
+                                    "1" * 129, "1e999999999999999999999999999"])
+def test_drift_numeric_expansion_rejected(number):
+    payload, source, reader = drift_input()
+    raw = payload.replace(b"0.42", number.encode("ascii"))
+    assert raw != payload
+    with pytest.raises(ValueError):
+        project_drift_psi(raw, replace(source, sha256=hashlib.sha256(raw).hexdigest()), reader)
+
+
+def test_drift_nested_json_rejected():
+    payload, source, reader = drift_input()
+    raw = payload[:-1] + b', "unused":' + b"[" * 10000 + b"0" + b"]" * 10000 + b"}"
+    with pytest.raises(ValueError, match="nesting"):
+        project_drift_psi(raw, replace(source, sha256=hashlib.sha256(raw).hexdigest()), reader)
+
+
+def test_drift_enricher_actual_jsonl_contract(tmp_path):
+    # Load the real dependency-free producer module without importing the
+    # optional live drift-monitor package through runtime.drift.__init__.
+    from runpy import run_path
+    producer = Path(__file__).resolve().parents[1] / "runtime/drift/enricher.py"
+    enricher_type = run_path(str(producer))["DriftEnricher"]
+    enricher = enricher_type(context_path=tmp_path / "missing-context.json",
+                            obs_db_path=tmp_path / "records.jsonl")
+    report = enricher.enrich_and_store(
+        {"entity_key": "network::latency", "psi_score": 0.42},
+        baseline_id="baseline-1", window_id="window-1", run_iri=str(EX.run))
+    payload = enricher.obs_db_path.read_bytes()
+    assert payload.endswith(b"\n") and json.loads(payload) == report
+    _, source, reader = drift_input()
+    source = replace(source, feature_iri=report["@id"],
+                     baseline_iri=report["prov:hadPrimarySource"],
+                     sha256=hashlib.sha256(payload).hexdigest())
+    graph = project_drift_psi(payload, source, reader)
+    obs = only_obs(graph)
+    assert graph.value(obs, SOSA.hasSimpleResult).toPython() == Decimal("0.42")
+    assert (obs, SOSA.hasFeatureOfInterest, URIRef(report["@id"])) in graph
+    assert (EX.run, PROV.used, URIRef(report["prov:hadPrimarySource"])) in graph
+    assert graph.value(obs, SOSA.resultTime).toPython() == NOW
+    assert conforms(graph)[0]
+    assert set(graph) == set(project_drift_psi(payload, source, reader))
+    with pytest.raises(ValueError, match="digest"):
+        project_drift_psi(payload.rstrip(b"\n"), source, reader)

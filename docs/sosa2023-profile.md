@@ -108,3 +108,13 @@ system. The input limit is 1 MiB per record; larger or aggregate reports need
 a reviewed adapter. CI uses synthetic records shaped like the actual producer;
 no deployment claim is made. Actual monitor integration, snapshot catalogue
 and service-backed graph authorization are still pending.
+
+
+The PSI adapter also bounds the decimal coefficient and absolute exponent to
+128 each before RDF serialization. This is an application resource limit,
+not a SOSA/SSN constraint: compact exponent notation must not expand into
+arbitrarily large xsd:decimal literals. Excessive JSON nesting or decimal
+parser overflow is rejected. A mandatory test exercises the actual
+DriftEnricher JSONL writer with a synthetic report, including the newline
+in the trusted digest. It does not require or exercise the optional live
+monitor or a production source catalogue.

@@ -7,7 +7,7 @@ It does not enforce downstream storage/query authorization or publish data.
 """
 from dataclasses import dataclass
 from datetime import datetime
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 import hashlib
 import json
 
@@ -20,6 +20,8 @@ from .sosa_projection import LOCAL, ObservationEvidence, project_observation, _i
 _TIERS = {"Public": 0, "Internal": 1, "Confidential": 2, "Restricted": 3}
 _PSI = "https://ontology.example.com/drift#psiScore"
 _MAX_BYTES = 1024 * 1024
+_MAX_DECIMAL_DIGITS = 128
+_MAX_DECIMAL_EXPONENT = 128
 
 
 @dataclass(frozen=True)
@@ -76,8 +78,11 @@ def project_drift_psi(payload: bytes, source: DriftSource, reader: DriftReader) 
     if hashlib.sha256(payload).hexdigest() != source.sha256:
         raise ValueError("source digest mismatch")
     # Do not parse as JSON-LD: embedded contexts may dereference remote URLs.
-    report = json.loads(payload, parse_float=Decimal, parse_int=Decimal,
-                        parse_constant=Decimal, object_pairs_hook=_unique_object)
+    try:
+        report = json.loads(payload, parse_float=Decimal, parse_int=Decimal,
+                            parse_constant=Decimal, object_pairs_hook=_unique_object)
+    except (RecursionError, InvalidOperation) as exc:
+        raise ValueError("JSON numeric or nesting limit exceeded") from exc
     if not isinstance(report, dict):
         raise ValueError("JSON object required")
     for key, expected in (("@id", source.feature_iri),
@@ -89,6 +94,11 @@ def project_drift_psi(payload: bytes, source: DriftSource, reader: DriftReader) 
     value = report.get("drift:psiScore")
     if not isinstance(value, Decimal) or not value.is_finite() or value < 0:
         raise ValueError("measured nonnegative finite PSI required")
+    # xsd:decimal cannot use scientific notation. Bound lexical expansion
+    # before RDFLib serializes a compact exponent into a huge literal.
+    parts = value.as_tuple()
+    if len(parts.digits) > _MAX_DECIMAL_DIGITS or abs(parts.exponent) > _MAX_DECIMAL_EXPONENT:
+        raise ValueError("PSI decimal representation exceeds adapter limits")
     record, snapshot, run, baseline = map(
         _iri, (source.record_iri, source.snapshot_iri, source.run_iri, source.baseline_iri))
     if len({record, snapshot, run, baseline, _iri(source.feature_iri)}) != 5:
