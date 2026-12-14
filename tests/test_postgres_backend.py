@@ -456,3 +456,36 @@ def test_sosa_drift_postgres_query_measurement(sosa_drift_pg):
     with pytest.raises(PermissionError):
         backend.query_measurement(*key, reader)
     assert backend.query_measurement(*key, other_reader)[0] == other_graph.identifier
+
+
+
+def test_sosa_drift_postgres_federated_measurements(sosa_drift_pg, tmp_path):
+    from dataclasses import replace
+    from rdflib import URIRef, Literal
+    from src.sosa_drift_store import (
+        DRIFT_QUERY_PROFILE, SqliteDriftStore, query_federated_measurements,
+    )
+
+    _, pg = sosa_drift_pg
+    sqlite = SqliteDriftStore(tmp_path / "federation.sqlite")
+    payload, source, reader = _sosa_drift_input()
+    second = replace(source, snapshot_iri=source.snapshot_iri + "-sqlite")
+    pg.register(source, payload)
+    sqlite.register(second, payload)
+    pg_graph = pg.ingest(source.record_iri, source.snapshot_iri, reader)
+    sqlite_graph = sqlite.ingest(second.record_iri, second.snapshot_iri, reader)
+    sources = {"postgres": (DRIFT_QUERY_PROFILE, pg), "sqlite": (DRIFT_QUERY_PROFILE, sqlite)}
+    requests = [("sqlite", second.record_iri, second.snapshot_iri),
+                ("postgres", source.record_iri, source.snapshot_iri)]
+    def query():
+        return query_federated_measurements(requests, reader, profile=DRIFT_QUERY_PROFILE,
+                                           sources=sources)
+    result = query()
+    assert [(alias, iri) for alias, iri, _ in result] == [
+        ("postgres", pg_graph.identifier), ("sqlite", sqlite_graph.identifier)]
+    assert [row.snapshot for _, _, row in result] == [
+        URIRef(source.snapshot_iri), URIRef(second.snapshot_iri)]
+    assert all(row.digest == Literal(source.sha256) for _, _, row in result)
+    assert pg.revoke(source.tenant, source.record_iri, source.snapshot_iri)
+    with pytest.raises(PermissionError):
+        query()

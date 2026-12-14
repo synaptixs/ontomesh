@@ -214,3 +214,31 @@ query sandbox, integrity proof against privileged database changes, remote
 triple-store execution or production federation are implied. The tests use
 synthetic measurements and actual SQLite/PostgreSQL databases. Legacy query
 paths and defaults are unchanged.
+
+
+
+## Bounded profile-aware measurement federation (opt-in)
+
+`query_federated_measurements(requests, reader, profile=..., sources=...)`
+accepts up to 32 explicit (alias, record IRI, snapshot IRI) requests and
+a trusted server-owned registry mapping aliases to (profile, store).
+Only sosa2023-experimental is supported. The entire request plan is
+validated before graph reads; unknown aliases, mismatched profiles and
+duplicate requests fail closed. Every store independently reauthorizes
+the same server-resolved identity using its current snapshot policy.
+
+The fixed local query returns an immutable tuple of (source alias,
+graph IRI, RDFLib ResultRow), sorted by request key, retaining each
+measurement's record, snapshot, run, baseline and digest. Duplicate
+graph identities are rejected even across aliases. No graph union,
+cross-graph joins, arbitrary SPARQL, remote SERVICE or URL-based source
+discovery is implemented. Failure at any source returns no partial tuple.
+The 32-request limit is a local resource bound, not a standards requirement.
+
+This is a local multi-store coordinator, not distributed transactional
+federation. Snapshot acquisition and authorization occur independently
+at each store; a later revocation cannot recall an earlier detached
+result, including one acquired earlier within the same request. Stores
+and the registry must be trusted and configured by server code. Tests
+exercise synthetic sources in two independent SQLite databases and mixed
+live PostgreSQL/SQLite storage. Existing legacy paths are unchanged.

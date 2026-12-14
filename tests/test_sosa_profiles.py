@@ -1040,3 +1040,78 @@ def test_drift_store_query_rejects_missing_or_ambiguous_measurement(tmp_path, am
                    (graph.serialize(format="nt"),))
     with pytest.raises(DriftGraphConflict, match="exactly one"):
         store.query_measurement(*key, reader)
+
+
+
+def test_federated_measurements_preserve_provenance(tmp_path):
+    from src.sosa_drift_store import DRIFT_QUERY_PROFILE, query_federated_measurements
+
+    payload, source, reader = drift_input()
+    left = SqliteDriftStore(tmp_path / "left.sqlite")
+    right = SqliteDriftStore(tmp_path / "right.sqlite")
+    second = replace(source, snapshot_iri=str(EX.snapshot2))
+    left.register(source, payload)
+    right.register(second, payload)
+    first_graph = left.ingest(source.record_iri, source.snapshot_iri, reader)
+    second_graph = right.ingest(second.record_iri, second.snapshot_iri, reader)
+    assert first_graph.identifier != second_graph.identifier
+    sources = {"a": (DRIFT_QUERY_PROFILE, left), "b": (DRIFT_QUERY_PROFILE, right)}
+    requests = [("b", second.record_iri, second.snapshot_iri),
+                ("a", source.record_iri, source.snapshot_iri)]
+    def query(items, identity=reader):
+        return query_federated_measurements(items, identity, profile=DRIFT_QUERY_PROFILE,
+                                           sources=sources)
+    results = query(requests)
+    assert results == query(list(reversed(requests)))
+    assert [(alias, iri) for alias, iri, _ in results] == [
+        ("a", first_graph.identifier), ("b", second_graph.identifier)]
+    assert [row.snapshot for _, _, row in results] == [EX.snapshot, EX.snapshot2]
+    assert all(row.digest == Literal(source.sha256) and row.record == EX.record
+               and row.value.toPython() == Decimal("0.42") for _, _, row in results)
+    for denied in (replace(reader, tenant="other"), replace(reader, principal="mallory"),
+                   replace(reader, clearance="Internal")):
+        with pytest.raises(PermissionError):
+            query(requests, denied)
+    right.revoke(second.tenant, second.record_iri, second.snapshot_iri)
+    with pytest.raises(PermissionError):
+        query(requests)
+    assert query([requests[1]]) == (results[0],)
+
+
+def test_federated_measurements_preflight_before_reads(tmp_path, monkeypatch):
+    from src.sosa_drift_store import DRIFT_QUERY_PROFILE, query_federated_measurements
+
+    _, source, reader = drift_input()
+    store = SqliteDriftStore(tmp_path / "preflight.sqlite")
+    sources = {"a": (DRIFT_QUERY_PROFILE, store), "legacy": ("legacy", store)}
+    valid = ("a", source.record_iri, source.snapshot_iri)
+    def unexpected_read(*args):
+        pytest.fail("invalid plan attempted to read a graph")
+    monkeypatch.setattr(store, "query_measurement", unexpected_read)
+    def query(items, profile=DRIFT_QUERY_PROFILE, identity=reader):
+        return query_federated_measurements(items, identity, profile=profile, sources=sources)
+    for items in ([], iter([valid]), [valid] * 33, [valid, valid],
+                  [valid, ("unknown", *valid[1:])], [valid, ("legacy", *valid[1:])],
+                  [valid, ("a", "not an IRI", valid[2])]):
+        with pytest.raises(ValueError):
+            query(items)
+    with pytest.raises(ValueError):
+        query([valid], "legacy")
+    for invalid in (replace(reader, tenant=""), replace(reader, principal=""),
+                    replace(reader, clearance="invalid")):
+        with pytest.raises(PermissionError):
+            query([valid], identity=invalid)
+
+
+def test_federated_measurements_reject_duplicate_graph(tmp_path):
+    from src.sosa_drift_store import DRIFT_QUERY_PROFILE, query_federated_measurements
+
+    payload, source, reader = drift_input()
+    store = SqliteDriftStore(tmp_path / "duplicate.sqlite")
+    store.register(source, payload)
+    store.ingest(source.record_iri, source.snapshot_iri, reader)
+    with pytest.raises(DriftGraphConflict, match="duplicate federated graph"):
+        query_federated_measurements(
+            [(alias, source.record_iri, source.snapshot_iri) for alias in ("a", "b")],
+            reader, profile=DRIFT_QUERY_PROFILE,
+            sources={alias: (DRIFT_QUERY_PROFILE, store) for alias in ("a", "b")})

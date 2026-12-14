@@ -200,3 +200,46 @@ class SqliteDriftStore(_DriftStore):
         with closing(sqlite3.connect(self._path, timeout=10)) as db, db:
             db.execute("BEGIN IMMEDIATE")
             yield db
+
+
+
+DRIFT_QUERY_PROFILE = "sosa2023-experimental"
+_MAX_FEDERATED_SNAPSHOTS = 32
+
+
+def query_federated_measurements(requests, reader: DriftReader, *, profile, sources):
+    """Collect fixed PSI results from a bounded, server-owned store registry.
+
+    requests is a list/tuple of (source alias, record IRI, snapshot IRI).
+    sources maps trusted aliases to (profile identifier, drift store).
+    Never resolve an alias to a URL or accept request-supplied stores.
+    Results are an immutable tuple of (alias, graph IRI, ResultRow) in
+    deterministic key order. No union, cross-graph inference or remote
+    SERVICE occurs. Every source independently reauthorizes the same
+    server-resolved reader. Any failure prevents returning a partial result.
+    Snapshot acquisition is per store, not a distributed transaction.
+    """
+    if profile != DRIFT_QUERY_PROFILE:
+        raise ValueError("unsupported measurement query profile")
+    if not isinstance(requests, (list, tuple)) or not 1 <= len(requests) <= _MAX_FEDERATED_SNAPSHOTS:
+        raise ValueError("bounded nonempty snapshot request required")
+    if not reader.tenant or not reader.principal or reader.clearance not in _TIERS:
+        raise PermissionError("drift source access denied")
+    planned = {}
+    for alias, record, snapshot in requests:
+        # Validate the entire plan before reading any graph.
+        key = (alias, str(_iri(record)), str(_iri(snapshot)))
+        if key in planned:
+            raise ValueError("duplicate measurement request")
+        if alias not in sources or sources[alias][0] != profile:
+            raise ValueError("unavailable compatible measurement source")
+        planned[key] = sources[alias][1]
+    results, graph_ids = [], set()
+    for alias, record, snapshot in sorted(planned):
+        store = planned[(alias, record, snapshot)]
+        graph_iri, row = store.query_measurement(record, snapshot, reader)
+        if graph_iri in graph_ids:
+            raise DriftGraphConflict("duplicate federated graph identity")
+        graph_ids.add(graph_iri)
+        results.append((alias, graph_iri, row))
+    return tuple(results)
