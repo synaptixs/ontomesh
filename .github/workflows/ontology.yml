@@ -9,6 +9,7 @@ on:
       - "toolkit.py"
       - "compliance/**.py"
       - "ontoforge/**.py"
+      - "wizard/strict_compliance.py"
       - "tests/test_compliance_bundle_contract.py"
       - "pyproject.toml"
       - "requirements.txt"
@@ -75,11 +76,11 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - name: Install test dependencies
-        run: pip install -e '.[test]'
+        run: pip install -e '.[test,wizard]'
       - name: Run strict compliance tests and coverage
         run: |
           mkdir -p compliance-evidence
-          python -m pytest -q tests/test_compliance_bundle_contract.py --strict-markers --junitxml=compliance-evidence/junit.xml --cov=compliance.strict_bundle --cov=ontoforge.cli --cov-branch --cov-report=term-missing --cov-report=json:compliance-evidence/coverage.json
+          python -m pytest -q tests/test_compliance_bundle_contract.py --strict-markers --junitxml=compliance-evidence/junit.xml --cov=compliance.strict_bundle --cov=ontoforge.cli --cov=wizard.strict_compliance --cov-branch --cov-report=term-missing --cov-report=json:compliance-evidence/coverage.json
       - name: Enforce coverage and reject skipped tests
         run: |
           python - <<'PY'
@@ -92,7 +93,7 @@ jobs:
           if line < 95 or branch < 90:
               raise SystemExit("Strict compliance coverage below mandatory threshold")
           files = json.load(open("compliance-evidence/coverage.json"))["files"]
-          for module in ("strict_bundle.py", "ontoforge/cli.py"):
+          for module in ("strict_bundle.py", "ontoforge/cli.py", "wizard/strict_compliance.py"):
               matches = [d["summary"] for path, d in files.items() if path.endswith(module)]
               if len(matches) != 1:
                   raise SystemExit(f"Missing or ambiguous coverage: {module}")
@@ -103,7 +104,7 @@ jobs:
           if not cases or any(c.find("skipped") is not None for c in cases):
               raise SystemExit("missing or skipped mandatory test")
           bundle_cases = [c for c in cases if c.get("classname", "").endswith("test_compliance_bundle_contract")]
-          if len(bundle_cases) < 90:
+          if len(bundle_cases) < 125:
               raise SystemExit("missing mandatory compliance bundle contract tests")
           PY
       - name: Build distributions and test installed strict consumer (no publish)
@@ -139,7 +140,7 @@ jobs:
                   parts = PurePosixPath(name).parts
                   if forbidden.intersection(parts) or ".." in parts or name.startswith("/"):
                       raise SystemExit(f"Forbidden distribution member: {name}")
-          for path in ("compliance/strict_bundle.py", "ontoforge/cli.py"):
+          for path in ("compliance/strict_bundle.py", "ontoforge/cli.py", "wizard/strict_compliance.py"):
               if path not in wheel_names or not any(n.endswith("/" + path) for n in sdist_names):
                   raise SystemExit(f"Missing strict consumer: {path}")
           print(f"Distribution contents checked: wheel={len(wheel_names)}, sdist={len(sdist_names)}")
@@ -149,10 +150,10 @@ jobs:
           python -m venv "$RUNNER_TEMP/ontomesh-smoke"
           smoke="$RUNNER_TEMP/ontomesh-smoke/bin"
           "$smoke/python" -m pip install --upgrade "pip==26.3.1"
-          "$smoke/pip" install "$wheel[strict-compliance]"
+          "$smoke/pip" install "$wheel[strict-compliance,wizard]"
           "$smoke/pip" check
           cd "$RUNNER_TEMP"
-          "$smoke/python" -c 'from importlib.metadata import version; import ontoforge; import compliance.strict_bundle; assert ontoforge.__version__ == version("ontoforge")'
+          "$smoke/python" -c 'from importlib.metadata import version; import ontoforge; import compliance.strict_bundle; from wizard.strict_compliance import create_app; assert ontoforge.__version__ == version("ontoforge")'
           "$smoke/ontoforge" verify-compliance --help
           if "$smoke/ontoforge" verify-compliance nonexistent.zip --policy nonexistent.json --artifact-id absent --policy-sha256 "$(printf '%064d' 0)"; then
             echo "Unexpected acceptance by installed strict verifier"

@@ -25,3 +25,22 @@ Require all applicable CI, 90+ mandatory tests with no skips, per-module >=95% l
 
 ## Candidate validation record — CI #179 (December 14, 2026)
 PR #68 head 0106e5db04051a1265c3bb61445ae63a3f888e71; merge-test 30e4c45ece73291b0ba16646099f3a328af1db6f; run 49348220719 returned failure. Regression comparison: baseline 976 passing and 11 historical nonpassing; candidate 1065 passing, 11 historical nonpassing and one new README version regression; no missing tests. The installed-dependency audit reported 12 advisory entries for pip 25.0.1 (six distinct advisory IDs). The package audit found generated compliance evidence in both distributions. This follow-up synchronizes README version metadata without claiming a published image, builds distributions from git archive HEAD, adds manifest/package discovery exclusions and a mandatory archive-content gate, and pins pip 26.3.1 in smoke and audit venvs (above the reported remediation floor of 26.2). The dependency audit remains mandatory with no advisory ignores. Fresh CI must verify these corrections; web consumption-boundary closure remains outstanding. No release GO is claimed.
+
+
+## Candidate validation record — CI #180 (December 14, 2026)
+
+PR #68 head 3440a7c5d03b06b7784a2a378e3efc089b84370b, base 95ca99656db14912dd4dad4c541d82dfa5d919a9, merge-test 1e226c1cf73a68271417ea909b7d8b9a50ed6b2f, run 49372278473: all 11 jobs passed. Baseline 976 passes; candidate 1066 passes, 10 historical skips and one xfail; zero new regressions or missing tests. 90 strict tests per Python 3.10/3.11/3.12, 100% measured strict verifier and CLI line/branch coverage; 34 live-service suite passes. Clean archive gate: 191 wheel, 398 source members; installed dependency audit 16 distributions, zero reported vulnerabilities. Retrieved ZIP digests: regression 4d56d56e923f05d2111d2d1a1cc255e7f649c84a35cbceee6ba90937fa440a32; strict d950c6c8d5c276ef01cf80d895a26f9ab25e00e123ca6ab99c8501a48d3ef8ac. Historical 33/43 failed CQs remain visible. These results apply to the preceding commit only.
+
+## Isolated strict HTTP consumer
+
+Install `ontoforge[strict-compliance,wizard]`. Run a **separate** WSGI service behind an authenticated TLS ingress, with request rate/timeout limits and no legacy wizard routes or write privileges. Use a dedicated nonroot identity, operator-owned read-only mounts for config/policy/registered archives, and ensure no legacy wizard, tenant or upload process can modify these mounts. Do not expose the development server or co-host the historical unauthenticated wizard. The service does not use its session, cookies or CORS.
+
+Provision an absolute config filename via ONTOMESH_STRICT_WEB_CONFIG, and a JSON object with policy_path (absolute), policy_sha256 (the independent current policy pin), and artifacts (object mapping artifact IDs to objects containing absolute path and token_sha256). Each token must be a separately generated high-entropy URL-safe bearer credential (at least 256 bits); store only its SHA-256 digest in config. Scope tokens to authorized artifact IDs; never share them between principals with different access. Do not log authorization headers or put credentials in URLs. The operator must provision independent policy pins, protect the config, revoke credentials and restart all workers atomically on policy or credential rotation; the service does not autonomously establish latest-policy freshness. Example deployment command (bind loopback behind TLS proxy):
+
+```sh
+gunicorn --bind 127.0.0.1:5001 'wizard.strict_compliance:create_app()'
+```
+
+POST /api/comply/strict/verify with Authorization: Bearer <credential> and application/json body containing only artifact_id. No paths, keys, policy pins or query parameters may be provided by callers. Unknown or unauthorized IDs return 403; malformed requests 400/413; rejected evidence 422; missing strict dependency 503; successful strict verification 200 with the verified digest. Responses are no-store and do not expose paths or verifier errors. The existing legacy wizard is unchanged and not an independent trust boundary. This opt-in separate HTTP consumer is tested with real synthetic exported bundles, not actual deployment evidence.
+
+The added HTTP tests, per-module coverage gate, installed wizard dependency audit and distribution smoke check must all pass on the exact new candidate. Do not mark M1 complete until the new CI and release preflight succeed. No release or W3C conformance claim.
