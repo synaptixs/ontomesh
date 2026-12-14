@@ -156,3 +156,39 @@ def test_cq_evo02_detects_invalid_candidate_even_without_title(value):
                 f'ex:bad a evo:EvolutionProposal ; evo:status "APPROVED" {value} .',
                 format="turtle")
     assert [str(row.proposal) for row in graph.query(query)] == ["urn:cq:bad"]
+
+@pytest.mark.parametrize("value", [
+    "",
+    "; vec:owlClass ex:unresolvedLongClassName",
+    '; vec:owlClass "urn:cq:ClassA"',
+    "; vec:owlClass [ a owl:Class ]",
+    "; vec:owlClass ex:notClass",
+    "; vec:owlClass ex:rdfsClass",
+    "; vec:owlClass ex:ClassA, ex:unresolvedLongClassName",
+])
+def test_cq_vec01_rejects_invalid_class_metadata(value):
+    prefixes = """
+        @prefix vec: <https://ontology.example.com/vector/> .
+        @prefix owl: <http://www.w3.org/2002/07/owl#> .
+        @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+    """
+    safe = """
+        ex:ClassA a owl:Class .
+        ex:ClassB a owl:Class .
+        ex:notClass a owl:ObjectProperty .
+        ex:rdfsClass a rdfs:Class .
+        ex:ok a vec:EmbeddingRecord ; vec:inIndex ex:index ;
+            vec:owlClass ex:ClassA, ex:ClassB .
+        ex:outside a vec:EmbeddingRecord .
+    """
+    graph, query = _cq_graph_and_query(
+        "CQ-VEC-01-index-records-typed.sparql", prefixes + safe
+    )
+    graph.parse(
+        data=_CQ_PREFIXES + prefixes +
+        f"ex:bad a vec:EmbeddingRecord ; vec:inIndex ex:index {value} .",
+        format="turtle",
+    )
+    assert [(str(row.record), str(row["index"])) for row in graph.query(query)] == [
+        ("urn:cq:bad", "urn:cq:index")
+    ]

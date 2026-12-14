@@ -17,15 +17,18 @@
 
 PREFIX vec: <https://ontology.example.com/vector/>
 PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+PREFIX owl: <http://www.w3.org/2002/07/owl#>
 
 SELECT ?record ?index
 WHERE {
     ?record a vec:EmbeddingRecord ;
             vec:inIndex ?index .
 
-    FILTER NOT EXISTS {
-        ?record vec:owlClass ?cls .
-        FILTER (STRLEN(STR(?cls)) > 8)
-    }
+    # Missing metadata or any invalid value is a violation, even when
+    # another value resolves to a declared OWL class in this graph.
+    FILTER (NOT EXISTS { ?record vec:owlClass ?cls } || EXISTS {
+        ?record vec:owlClass ?bad .
+        FILTER (!isIRI(?bad) || NOT EXISTS { ?bad a owl:Class })
+    })
 }
 LIMIT 20
