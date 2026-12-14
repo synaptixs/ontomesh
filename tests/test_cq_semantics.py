@@ -92,3 +92,67 @@ def test_inventory_fails_closed(tmp_path, ids, match):
     with pytest.raises(ValueError, match=match):
         write_diagnostics(source, destination)
     assert not destination.exists()
+
+
+# Nonvacuous synthetic witnesses for repaired, tracked query files.
+_CQ_PREFIXES = """
+@prefix ex: <urn:cq:> .
+@prefix tmf: <https://ontology.example.com/tmf/> .
+@prefix prov: <http://www.w3.org/ns/prov#> .
+@prefix evo: <https://ontology.example.com/evolution/> .
+"""
+
+
+def _cq_graph_and_query(filename, safe):
+    from pathlib import Path
+    from rdflib import Graph
+
+    query = (Path(__file__).resolve().parent / "sparql" / filename).read_text(
+        encoding="utf-8"
+    )
+    graph = Graph().parse(data=_CQ_PREFIXES + safe, format="turtle")
+    assert len(graph) > 0
+    assert list(graph.query(query)) == []
+    return graph, query
+
+
+@pytest.mark.parametrize("links", [
+    "",
+    "; prov:wasAttributedTo ex:agent",
+    "; prov:wasGeneratedBy ex:activity",
+    "; prov:wasGeneratedBy ex:unassociated ; prov:wasAttributedTo ex:agent",
+])
+def test_cq_cmp01_detects_each_missing_provenance_link(links):
+    safe = """
+        ex:activity prov:wasAssociatedWith ex:agent .
+        ex:ok a tmf:ObservationRecord ; tmf:confidence_score 0.8 ;
+            prov:wasGeneratedBy ex:activity ; prov:wasAttributedTo ex:agent .
+        ex:low a tmf:ObservationRecord ; tmf:confidence_score 0.79 .
+    """
+    graph, query = _cq_graph_and_query("CQ-CMP-01-prov-chain-complete.sparql", safe)
+    graph.parse(data=_CQ_PREFIXES +
+                f"ex:bad a tmf:ObservationRecord ; tmf:confidence_score 0.8 {links} .",
+                format="turtle")
+    assert [(str(row.obs), str(row.confidence)) for row in graph.query(query)] == [
+        ("urn:cq:bad", "0.8")
+    ]
+
+
+@pytest.mark.parametrize("value", [
+    "",
+    '; evo:candidateTurtle ""',
+    '; evo:candidateTurtle "short"',
+    '; evo:candidateTurtle "              "',
+    "; evo:candidateTurtle ex:notATurtleLiteral",
+])
+def test_cq_evo02_detects_invalid_candidate_even_without_title(value):
+    safe = """
+        ex:ok a evo:EvolutionProposal ; evo:status "APPROVED" ; evo:title "ok" ;
+            evo:candidateTurtle "<urn:s> <urn:p> <urn:o> ." .
+        ex:draft a evo:EvolutionProposal ; evo:status "DRAFT" .
+    """
+    graph, query = _cq_graph_and_query("CQ-EVO-02-approved-turtle-valid.sparql", safe)
+    graph.parse(data=_CQ_PREFIXES +
+                f'ex:bad a evo:EvolutionProposal ; evo:status "APPROVED" {value} .',
+                format="turtle")
+    assert [str(row.proposal) for row in graph.query(query)] == ["urn:cq:bad"]

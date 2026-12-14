@@ -23,12 +23,12 @@ WHERE {
 
     FILTER (?confidence >= 0.8)
 
-    FILTER NOT EXISTS {
+    # Either missing link is sufficient to report a violation.
+    FILTER (NOT EXISTS {
         ?obs prov:wasGeneratedBy ?activity .
         ?activity prov:wasAssociatedWith ?agent .
-    }
-    FILTER NOT EXISTS {
+    } || NOT EXISTS {
         ?obs prov:wasAttributedTo ?agent2 .
-    }
+    })
 }
 LIMIT 20
