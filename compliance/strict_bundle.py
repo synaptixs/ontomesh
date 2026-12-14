@@ -151,11 +151,15 @@ def _valid_window(record, now):
              start <= now < end, "invalid or inactive trust window")
 
 
-def verify_registered_bundle(bundle_path, *, policy_path, artifact_id: str) -> dict:
+def verify_registered_bundle(bundle_path, *, policy_path, artifact_id: str,
+                             expected_policy_sha256: str) -> dict:
     """Resolve pins from a separately authenticated, operator-controlled snapshot.
 
-    The caller must provision the policy via a trusted channel, enforce its
-    filesystem permissions and prevent rollback to older policy snapshots.
+    The caller must provision the current policy digest via a trusted channel,
+    independently of both the archive and the policy file. The same bounded
+    bytes are hashed and parsed; stale or altered snapshots fail closed.
+    Freshness of the externally supplied digest and access controls remain
+    the provisioner's responsibility.
     The artifact ID comes from that trusted workflow, never from the ZIP.
     This is current-time verification; revoked keys cannot verify old bundles
     under this policy. No network lookup or legacy verification fallback.
@@ -166,6 +170,10 @@ def verify_registered_bundle(bundle_path, *, policy_path, artifact_id: str) -> d
         with open(policy_path, "rb") as source:
             raw = source.read(MAX_TRUST_POLICY + 1)
         _require(len(raw) <= MAX_TRUST_POLICY, "trust policy size limit")
+        _require(re.fullmatch(r"[0-9a-f]{64}", expected_policy_sha256) is not None,
+                 "invalid trusted policy digest")
+        _require(hashlib.sha256(raw).hexdigest() == expected_policy_sha256,
+                 "trust policy digest mismatch")
         policy = json.loads(raw, object_pairs_hook=_unique_object)
         _json(policy)
         _require(policy["schema"] == "ontomesh-compliance-trust-v1",
@@ -197,9 +205,12 @@ def main(argv=None):
                         help="Separately authenticated operator trust snapshot")
     parser.add_argument("--artifact-id", required=True,
                         help="Independently supplied artifact identifier")
+    parser.add_argument("--policy-sha256", required=True,
+                        help="Current policy digest from independent trusted control plane")
     args = parser.parse_args(argv)
     result = verify_registered_bundle(args.bundle, policy_path=args.policy,
-                                      artifact_id=args.artifact_id)
+                                      artifact_id=args.artifact_id,
+                                      expected_policy_sha256=args.policy_sha256)
     print(json.dumps(result, sort_keys=True))
     return 0 if result["ok"] else 1
 

@@ -355,8 +355,9 @@ def _registered(exported, trusted_policy, artifact_id="artifact-1"):
     path, _key, _digest = exported
     policy_path, policy = trusted_policy
     policy_path.write_text(json.dumps(policy))
-    return strict.verify_registered_bundle(path, policy_path=policy_path,
-                                           artifact_id=artifact_id)
+    return strict.verify_registered_bundle(
+        path, policy_path=policy_path, artifact_id=artifact_id,
+        expected_policy_sha256=hashlib.sha256(policy_path.read_bytes()).hexdigest())
 
 
 def test_registered_verification_uses_external_snapshot(exported, trusted_policy):
@@ -424,13 +425,15 @@ def test_registered_rejects_malformed_policy(exported, trusted_policy, raw):
     policy_path, _ = trusted_policy
     policy_path.write_bytes(raw)
     assert not strict.verify_registered_bundle(
-        exported[0], policy_path=policy_path, artifact_id="artifact-1")["ok"]
+        exported[0], policy_path=policy_path, artifact_id="artifact-1",
+        expected_policy_sha256=hashlib.sha256(raw).hexdigest())["ok"]
 
 
 def test_registered_missing_and_oversized_policy(exported, trusted_policy, monkeypatch):
     policy_path, policy = trusted_policy
     assert not strict.verify_registered_bundle(
-        exported[0], policy_path=policy_path, artifact_id="artifact-1")["ok"]
+        exported[0], policy_path=policy_path, artifact_id="artifact-1",
+        expected_policy_sha256="0" * 64)["ok"]
     monkeypatch.setattr(strict, "MAX_TRUST_POLICY", 1)
     assert not _registered(exported, (policy_path, policy))["ok"]
 
@@ -451,11 +454,13 @@ def test_registered_cli_exit_status(exported, trusted_policy, capsys):
     policy_path, policy = trusted_policy
     policy_path.write_text(json.dumps(policy))
     args = [str(exported[0]), "--policy", str(policy_path),
-            "--artifact-id", "artifact-1"]
+            "--artifact-id", "artifact-1", "--policy-sha256",
+            hashlib.sha256(policy_path.read_bytes()).hexdigest()]
     assert strict.main(args) == 0
     assert json.loads(capsys.readouterr().out)["ok"]
     policy["artifacts"]["artifact-1"]["active"] = False
     policy_path.write_text(json.dumps(policy))
+    args[-1] = hashlib.sha256(policy_path.read_bytes()).hexdigest()
     assert strict.main(args) == 1
     assert not json.loads(capsys.readouterr().out)["ok"]
 
@@ -472,7 +477,8 @@ def test_registered_module_entrypoint(exported, trusted_policy, monkeypatch, cap
         valid_from=policy["valid_from"], valid_until=policy["valid_until"])
     policy_path.write_text(json.dumps(policy))
     monkeypatch.setattr(sys, "argv", ["strict_bundle", str(exported[0]),
-                        "--policy", str(policy_path), "--artifact-id", "artifact-1"])
+                        "--policy", str(policy_path), "--artifact-id", "artifact-1",
+                        "--policy-sha256", hashlib.sha256(policy_path.read_bytes()).hexdigest()])
     with warnings.catch_warnings():
         warnings.filterwarnings("ignore", message=".*found in sys.modules.*",
                                 category=RuntimeWarning)
@@ -492,3 +498,49 @@ def test_strict_rejects_deeply_nested_archive_json(exported, tmp_path):
                 data = b"[" * 2000 + b"]" * 2000
             changed.writestr(name, data)
     assert not _strict(target, key, hashlib.sha256(target.read_bytes()).hexdigest())["ok"]
+
+
+@pytest.mark.parametrize("pin", [None, "", "0" * 63, "A" * 64, "0" * 64])
+def test_registered_rejects_invalid_or_wrong_policy_digest(exported, trusted_policy, pin):
+    policy_path, policy = trusted_policy
+    policy_path.write_text(json.dumps(policy))
+    assert not strict.verify_registered_bundle(
+        exported[0], policy_path=policy_path, artifact_id="artifact-1",
+        expected_policy_sha256=pin)["ok"]
+
+
+def test_registered_rejects_rolled_back_policy_with_current_pin(exported, trusted_policy):
+    policy_path, policy = trusted_policy
+    policy_path.write_text(json.dumps(policy))
+    old = policy_path.read_bytes()
+    old_pin = hashlib.sha256(old).hexdigest()
+    def verify(pin):
+        return strict.verify_registered_bundle(
+            exported[0], policy_path=policy_path, artifact_id="artifact-1",
+            expected_policy_sha256=pin)["ok"]
+    assert verify(old_pin)
+    policy["artifacts"]["artifact-1"]["active"] = False
+    policy_path.write_text(json.dumps(policy))
+    current_pin = hashlib.sha256(policy_path.read_bytes()).hexdigest()
+    assert not verify(current_pin)
+    policy_path.write_bytes(old)
+    assert not verify(current_pin)
+
+
+def test_registered_rejects_changed_policy_bytes(exported, trusted_policy):
+    policy_path, policy = trusted_policy
+    policy_path.write_text(json.dumps(policy))
+    pin = hashlib.sha256(policy_path.read_bytes()).hexdigest()
+    policy_path.write_bytes(policy_path.read_bytes() + b"\n")
+    assert not strict.verify_registered_bundle(
+        exported[0], policy_path=policy_path, artifact_id="artifact-1",
+        expected_policy_sha256=pin)["ok"]
+
+
+def test_registered_cli_requires_independent_policy_digest(exported, trusted_policy):
+    policy_path, policy = trusted_policy
+    policy_path.write_text(json.dumps(policy))
+    with pytest.raises(SystemExit) as exc:
+        strict.main([str(exported[0]), "--policy", str(policy_path),
+                     "--artifact-id", "artifact-1"])
+    assert exc.value.code == 2

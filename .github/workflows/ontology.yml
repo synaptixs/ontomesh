@@ -123,7 +123,7 @@ jobs:
           if not cases or any(c.find("skipped") is not None for c in cases):
               raise SystemExit("missing or skipped mandatory test")
           bundle_cases = [c for c in cases if c.get("classname", "").endswith("test_compliance_bundle_contract")]
-          if len(bundle_cases) < 75:
+          if len(bundle_cases) < 83:
               raise SystemExit("missing mandatory compliance bundle contract tests")
           PY
       - name: Inventory tracked vocabulary references
