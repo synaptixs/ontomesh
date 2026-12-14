@@ -191,3 +191,137 @@ def test_independent_contract_binds_unsigned_envelope_summary_to_external_digest
     ))
     with pytest.raises(AssertionError, match="artifact digest"):
         _assert_synthetic_contract(target, key, digest)
+
+
+# Production strict API is tested independently of the legacy test oracle.
+from compliance import strict_bundle as strict
+
+
+def _strict(path, key, digest, signer=SIGNER):
+    return strict.verify_bundle_strict(path, expected_signer=signer,
+                                       expected_public_key=key,
+                                       expected_sha256=digest)
+
+
+def test_strict_accepts_real_export_and_keeps_legacy_default(exported):
+    path, key, digest = exported
+    result = _strict(path, key, digest)
+    assert result["ok"] and result["sha256"] == digest
+    assert result["signer_iri"] == SIGNER
+    assert bundle.verify_bundle(str(path))["ok"]
+
+
+@pytest.mark.parametrize("scenario", [
+    "listed-bytes", "missing-listed", "missing-manifest", "manifest-signature",
+    "missing-envelope", "extra-member", "duplicate-member",
+    "envelope-evidence", "envelope-signature",
+])
+def test_strict_rejects_damage_even_with_synthetic_replacement_digest(
+    exported, tmp_path, scenario,
+):
+    path, key, _ = exported
+    target = tmp_path / "changed.zip"
+    _rewrite(path, target, scenario)
+    assert not _strict(target, key, hashlib.sha256(target.read_bytes()).hexdigest())["ok"]
+
+
+def test_strict_binds_unsigned_summary_to_original_digest(exported, tmp_path):
+    path, key, digest = exported
+    target = tmp_path / "changed.zip"
+    _rewrite(path, target, "envelope-summary")
+    assert not _strict(target, key, digest)["ok"]
+
+
+@pytest.mark.parametrize("pin", ["signer", "empty-signer", "key", "short-key",
+                                 "padded-key", "digest", "bad-digest", "none"])
+def test_strict_rejects_wrong_or_malformed_pins(exported, pin):
+    path, key, digest = exported
+    signer = SIGNER
+    if pin == "signer":
+        signer = "urn:other"
+    elif pin == "empty-signer":
+        signer = ""
+    elif pin == "key":
+        _, key = _crypto.generate_keypair()
+    elif pin == "short-key":
+        key = "AA"
+    elif pin == "padded-key":
+        key += "="
+    elif pin == "digest":
+        digest = "0" * 64
+    elif pin == "bad-digest":
+        digest = "wrong"
+    elif pin == "none":
+        key = None
+    assert not _strict(path, key, digest, signer)["ok"]
+
+
+@pytest.mark.parametrize("limit", ["MAX_ARCHIVE", "MAX_MEMBER", "MAX_EXPANDED"])
+def test_strict_resource_limits(exported, monkeypatch, limit):
+    path, key, digest = exported
+    monkeypatch.setattr(strict, limit, 1)
+    assert not _strict(path, key, digest)["ok"]
+
+
+def test_strict_non_zip_and_missing_path(exported, tmp_path):
+    _, key, digest = exported
+    target = tmp_path / "not-zip"
+    assert not _strict(target, key, digest)["ok"]
+    target.write_bytes(b"not a zip")
+    assert not _strict(target, key, hashlib.sha256(target.read_bytes()).hexdigest())["ok"]
+
+
+@pytest.mark.parametrize("field,value", [
+    ("cmp:signerIri", "urn:wrong"),
+    ("cmp:publicKey", "wrong"),
+    ("cmp:signatureAlgorithm", "RSA"),
+    ("@context", {}),
+    ("@type", "wrong"),
+    ("cmp:bundleVersion", "2.0.0"),
+    ("cmp:decisionIri", "urn:wrong"),
+    ("cmp:signature", "AA"),
+    ("cmp:summary", float("nan")),
+])
+def test_strict_envelope_validation(exported, tmp_path, field, value):
+    source, key, _ = exported
+    target = tmp_path / "changed.zip"
+    with zipfile.ZipFile(source) as original, zipfile.ZipFile(target, "w") as changed:
+        for name in original.namelist():
+            data = original.read(name)
+            if name == "evidence.jsonld":
+                doc = json.loads(data)
+                doc[field] = value
+                data = _json(doc)
+            changed.writestr(name, data)
+    assert not _strict(target, key, hashlib.sha256(target.read_bytes()).hexdigest())["ok"]
+
+
+def test_strict_rejects_duplicate_json_keys(exported, tmp_path):
+    source, key, _ = exported
+    target = tmp_path / "duplicate.zip"
+    with zipfile.ZipFile(source) as original, zipfile.ZipFile(target, "w") as changed:
+        for name in original.namelist():
+            data = original.read(name)
+            if name == "evidence.jsonld":
+                data = b'{"cmp:signature":"duplicate",' + data.lstrip()[1:]
+            changed.writestr(name, data)
+    assert not _strict(target, key, hashlib.sha256(target.read_bytes()).hexdigest())["ok"]
+
+
+def test_strict_rejects_signed_incomplete_manifest(exported, tmp_path):
+    source, key, _ = exported
+    secret = (tmp_path / "keys" / "compliance.sk").read_text().strip()
+    target = tmp_path / "changed.zip"
+    with zipfile.ZipFile(source) as original, zipfile.ZipFile(target, "w") as changed:
+        for name in original.namelist():
+            data = original.read(name)
+            if name == "manifest.json":
+                doc = json.loads(data)
+                doc.pop("signature")
+                doc.pop("public_key")
+                doc["files"].pop()
+                doc["signature"] = _crypto.sign(_json(doc), secret)
+                doc["public_key"] = key
+                data = _json(doc)
+            changed.writestr(name, data)
+    assert not _strict(target, key, hashlib.sha256(target.read_bytes()).hexdigest())["ok"]

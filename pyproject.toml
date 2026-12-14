@@ -131,7 +131,8 @@ neptune  = ["boto3>=1.35.0"]
 redis = ["redis>=5.0.0"]
 
 # ── Testing ──────────────────────────────────────────────────────────────
-test     = ["pytest>=8.2.2", "pytest-cov>=6.0", "hypothesis>=6.100"]
+strict-compliance = ["cryptography>=44.0.1"]
+test     = ["pytest>=8.2.2", "pytest-cov>=6.0", "hypothesis>=6.100", "cryptography>=44.0.1"]
 
 # ── Convenience aggregate ────────────────────────────────────────────────
 all = [
@@ -162,6 +163,7 @@ all = [
     "pytest>=8.2.2",
     "pytest-cov>=6.0",
     "hypothesis>=6.100",
+    "cryptography>=44.0.1",
 ]
 
 [project.scripts]

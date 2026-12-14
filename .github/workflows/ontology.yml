@@ -12,6 +12,7 @@ on:
       - "tests/test_sosa_profiles.py"
       - "tests/test_cq_semantics.py"
       - "tests/test_compliance_bundle_contract.py"
+      - "compliance/strict_bundle.py"
       - "tests/test_postgres_backend.py"
       - "tests/test_events_bus_redis.py"
       - "wizard/ontologies_store.py"
@@ -98,7 +99,7 @@ jobs:
           ONTOMESH_SOSA_FIXTURE_OUT: sosa-evidence/synthetic
         run: |
           mkdir -p sosa-evidence
-          python -m pytest -q tests/test_sosa_ssn_preflight.py tests/test_sosa_profiles.py tests/test_cq_semantics.py tests/test_compliance_bundle_contract.py --strict-markers --junitxml=sosa-evidence/junit.xml --cov=src.sosa_profile --cov=src.sosa_projection --cov=src.sosa_drift_adapter --cov=src.sosa_drift_store --cov=src.cq_semantics --cov-branch --cov-report=term-missing --cov-report=json:sosa-evidence/coverage.json
+          python -m pytest -q tests/test_sosa_ssn_preflight.py tests/test_sosa_profiles.py tests/test_cq_semantics.py tests/test_compliance_bundle_contract.py --strict-markers --junitxml=sosa-evidence/junit.xml --cov=src.sosa_profile --cov=src.sosa_projection --cov=src.sosa_drift_adapter --cov=src.sosa_drift_store --cov=src.cq_semantics --cov=compliance.strict_bundle --cov-branch --cov-report=term-missing --cov-report=json:sosa-evidence/coverage.json
       - name: Enforce coverage and reject skipped tests
         run: |
           python - <<'PY'
@@ -111,7 +112,7 @@ jobs:
           if line < 95 or branch < 90:
               raise SystemExit("SOSA coverage below mandatory threshold")
           files = json.load(open("sosa-evidence/coverage.json"))["files"]
-          for module in ("sosa_drift_adapter.py", "sosa_drift_store.py", "cq_semantics.py"):
+          for module in ("sosa_drift_adapter.py", "sosa_drift_store.py", "cq_semantics.py", "strict_bundle.py"):
               matches = [d["summary"] for path, d in files.items() if path.endswith(module)]
               if len(matches) != 1:
                   raise SystemExit(f"Missing or ambiguous coverage: {module}")
@@ -122,7 +123,7 @@ jobs:
           if not cases or any(c.find("skipped") is not None for c in cases):
               raise SystemExit("missing or skipped mandatory test")
           bundle_cases = [c for c in cases if c.get("classname", "").endswith("test_compliance_bundle_contract")]
-          if len(bundle_cases) < 13:
+          if len(bundle_cases) < 47:
               raise SystemExit("missing mandatory compliance bundle contract tests")
           PY
       - name: Inventory tracked vocabulary references
