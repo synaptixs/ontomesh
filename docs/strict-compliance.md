@@ -21,3 +21,7 @@ Keep the prior tested 3.10.2 artifacts and configuration. For a failed upgrade, 
 
 ## Release gates
 Require all applicable CI, 90+ mandatory tests with no skips, per-module >=95% line and >=90% branch coverage, regression comparisons, live service checks, clean package build/install, dependency audit, version and release identity checks, required independent reviews and server consumption-boundary closure. No tag or publication before verified GO.
+
+
+## Candidate validation record — CI #179 (December 14, 2026)
+PR #68 head 0106e5db04051a1265c3bb61445ae63a3f888e71; merge-test 30e4c45ece73291b0ba16646099f3a328af1db6f; run 49348220719 returned failure. Regression comparison: baseline 976 passing and 11 historical nonpassing; candidate 1065 passing, 11 historical nonpassing and one new README version regression; no missing tests. The installed-dependency audit reported 12 advisory entries for pip 25.0.1 (six distinct advisory IDs). The package audit found generated compliance evidence in both distributions. This follow-up synchronizes README version metadata without claiming a published image, builds distributions from git archive HEAD, adds manifest/package discovery exclusions and a mandatory archive-content gate, and pins pip 26.3.1 in smoke and audit venvs (above the reported remediation floor of 26.2). The dependency audit remains mandatory with no advisory ignores. Fresh CI must verify these corrections; web consumption-boundary closure remains outstanding. No release GO is claimed.

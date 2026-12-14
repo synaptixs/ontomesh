@@ -201,6 +201,11 @@ include = [
 ]
 exclude = [
     "tests*",
+    "compliance-evidence*",
+    "regression-evidence*",
+    "service-evidence*",
+    "build*",
+    "dist*",
     "output*",
     "db*",
     "scripts*",
