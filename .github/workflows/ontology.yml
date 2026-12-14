@@ -13,6 +13,9 @@ on:
       - "tests/test_compliance_bundle_contract.py"
       - "pyproject.toml"
       - "requirements.txt"
+      - "Dockerfile"
+      - ".dockerignore"
+      - ".github/workflows/publish-image.yml"
       - "tests/sparql/**.sparql"
       - ".github/workflows/ontology.yml"
   push:
@@ -378,6 +381,68 @@ jobs:
         with:
           name: service-backed-regression
           path: service-evidence/
+          if-no-files-found: error
+
+
+  # Version tags also publish container images. Validate both architectures
+  # before release; this job never logs in or pushes to a registry.
+  release-image-preflight:
+    name: Release image preflight (${{ matrix.arch }})
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - name: Build committed default image without publication
+        run: |
+          set -eu
+          mkdir -p image-evidence
+          git rev-parse HEAD > image-evidence/checkout-sha.txt
+          printf '%s\n' "$GITHUB_RUN_ID" > image-evidence/run-id.txt
+          context=$(mktemp -d "$RUNNER_TEMP/ontomesh-image.XXXXXX")
+          git archive HEAD | tar -x -C "$context"
+          docker buildx build --platform linux/${{ matrix.arch }} --load --tag ontomesh-preflight:local "$context"
+          docker image inspect ontomesh-preflight:local > image-evidence/image.json
+          test "$(docker image inspect --format '{{.Architecture}}' ontomesh-preflight:local)" = "${{ matrix.arch }}"
+      - name: Verify default image version, nonroot user and legacy health
+        run: |
+          set -eu
+          expected=$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
+          docker run --rm --network none --entrypoint python ontomesh-preflight:local -c 'import os, sys, ontoforge; assert os.getuid() == 10001; assert ontoforge.__version__ == sys.argv[1]' "$expected"
+          docker run --rm --network none --entrypoint ontoforge ontomesh-preflight:local --help > image-evidence/cli-help.txt
+          docker run -d --network none --name ontomesh-preflight ontomesh-preflight:local
+          trap 'docker logs ontomesh-preflight > image-evidence/container.log 2>&1 || true; docker rm -f ontomesh-preflight >/dev/null 2>&1 || true' EXIT
+          for attempt in $(seq 1 90); do
+            if docker exec ontomesh-preflight curl -fsS http://127.0.0.1:5051/live > image-evidence/live.txt; then
+              exit 0
+            fi
+            sleep 2
+          done
+          echo 'Default image liveness did not pass' >&2
+          exit 1
+      - name: Scan local image before release (no push)
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: ontomesh-preflight:local
+          format: json
+          output: image-evidence/trivy.json
+          severity: CRITICAL,HIGH
+          exit-code: "1"
+          ignore-unfixed: false
+          vuln-type: os,library
+      - name: Upload image preflight evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-image-${{ matrix.arch }}
+          path: image-evidence/
           if-no-files-found: error
 
   # ── Stage 1b: Artifact quality ratchet ───────────────────────────────────
