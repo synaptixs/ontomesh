@@ -253,3 +253,64 @@ def test_cq_rt01_materialized_registry_mapping_and_cardinality(scenario):
         assert actual == [("urn:cq:legacy", "Internal")]
     else:
         assert actual == []
+
+
+@pytest.mark.parametrize("cutoff,datatype,expected", [
+    ("2026-01-01T00:00:00Z", "dateTime", {"before", "equal", "offset"}),
+    ("2025-12-31T23:59:59Z", "dateTime", {"before"}),
+    ("2025-12-31T00:00:00Z", "dateTime", set()),
+    (None, None, {"before", "equal", "offset", "future"}),
+    ("2026-01-01T00:00:00", "dateTime", set()),
+    ("2026-01-01T00:00:00Z", "string", set()),
+])
+def test_cq_mem05_explicit_cutoff_and_current_invalidation(cutoff, datatype, expected):
+    from pathlib import Path
+    from rdflib import Graph, Literal, Namespace, RDF, XSD
+
+    query = (Path(__file__).resolve().parent / "sparql" /
+             "CQ-MEM-05-temporal-snapshot-correctness.sparql").read_text(encoding="utf-8")
+    tmf = Namespace("https://ontology.example.com/tmf/")
+    prov = Namespace("http://www.w3.org/ns/prov#")
+    ex = Namespace("urn:cq:")
+    graph = Graph()
+    for name, stamp, kind in [
+        ("before", "2025-12-31T23:59:59Z", XSD.dateTime),
+        ("equal", "2026-01-01T00:00:00Z", XSD.dateTime),
+        ("offset", "2025-12-31T19:00:00-05:00", XSD.dateTime),
+        ("future", "2026-01-01T00:00:01Z", XSD.dateTime),
+        ("invalidated", "2025-12-31T23:59:59Z", XSD.dateTime),
+        ("naive", "2025-12-31T23:59:59", XSD.dateTime),
+        ("string", "2025-12-31T23:59:59Z", XSD.string),
+        ("missing", None, None),
+    ]:
+        record = ex[name]
+        graph.add((record, RDF.type, tmf.ObservationRecord))
+        graph.add((record, tmf.entity_iri, ex.entity))
+        graph.add((record, tmf.derivation_method, Literal("MEASURED")))
+        if stamp is not None:
+            graph.add((record, prov.generatedAtTime, Literal(stamp, datatype=kind)))
+    # Invalidation happens after the earlier cutoff, but the existing
+    # runtime contract excludes all currently invalidated records.
+    graph.add((ex.invalidated, prov.wasInvalidatedBy, ex.future))
+    bindings = {} if cutoff is None else {"at": Literal(cutoff, datatype=XSD[datatype])}
+    rows = list(graph.query(query, initBindings=bindings))
+    assert len(rows) == len(expected)
+    assert {row.record for row in rows} == {ex[name] for name in expected}
+    assert all(row.entity == ex.entity and str(row.method) == "MEASURED" for row in rows)
+    assert list(graph.query(query, initBindings=bindings)) == rows
+
+
+def test_cq_mem05_no_timestamp_evidence():
+    from pathlib import Path
+    from rdflib import Graph, Literal, Namespace, RDF
+
+    query = (Path(__file__).resolve().parent / "sparql" /
+             "CQ-MEM-05-temporal-snapshot-correctness.sparql").read_text(encoding="utf-8")
+    graph = Graph()
+    assert list(graph.query(query)) == []
+    tmf = Namespace("https://ontology.example.com/tmf/")
+    ex = Namespace("urn:cq:")
+    graph.add((ex.record, RDF.type, tmf.ObservationRecord))
+    graph.add((ex.record, tmf.entity_iri, ex.entity))
+    graph.add((ex.record, tmf.derivation_method, Literal("MEASURED")))
+    assert list(graph.query(query)) == []
