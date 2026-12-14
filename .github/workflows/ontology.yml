@@ -329,7 +329,7 @@ jobs:
                         redis_suite=len(redis), drift_postgres=len(drift), nonpassing=nonpassing)
           (root / "summary.json").write_text(json.dumps(report, indent=2, sort_keys=True))
           print(json.dumps(report, indent=2))
-          if not live_pg or not redis or len(drift) < 5 or nonpassing:
+          if not live_pg or not redis or len(drift) < 6 or nonpassing:
               raise SystemExit("Live service tests missing, skipped or nonpassing")
           coverage = json.loads((root / "coverage.json").read_text())["files"]
           matches = [v["summary"] for k, v in coverage.items() if k.endswith("sosa_drift_postgres.py")]

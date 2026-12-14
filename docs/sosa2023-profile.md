@@ -194,3 +194,23 @@ connection pooling, automatic retries, distributed federation, performance
 claims or deployed monitor evidence are supplied. A PostgreSQL composite
 index has finite key length; unusually long identifiers may be rejected by
 the database, rather than silently truncated. Legacy defaults are unchanged.
+
+
+## Authorized local measurement query (opt-in)
+
+Both drift stores expose `query_measurement(record_iri, snapshot_iri, reader)`.
+The reader must be resolved by trusted server code. The operation calls the
+existing authorized graph retrieval boundary before running a fixed local
+SPARQL SELECT on the detached graph. It returns the graph IRI and one
+RDFLib ResultRow containing the observation, feature, property, decimal value,
+unit, time, sensor, procedure, source record/snapshot, run, baseline and
+source digest. The record and snapshot bindings are supplied as RDF terms;
+there is no caller-provided SPARQL, remote SERVICE, dataset loading or
+update operation. Missing or multiple complete matches fail closed.
+
+Each call rechecks current source policy at snapshot acquisition; revocation
+cannot recall previously released data. No cross-snapshot joins, arbitrary
+query sandbox, integrity proof against privileged database changes, remote
+triple-store execution or production federation are implied. The tests use
+synthetic measurements and actual SQLite/PostgreSQL databases. Legacy query
+paths and defaults are unchanged.

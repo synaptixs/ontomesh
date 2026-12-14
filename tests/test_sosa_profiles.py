@@ -981,3 +981,62 @@ def test_drift_store_concurrent_revocation_prevents_publication(tmp_path):
         assert db.execute(
             "SELECT revoked, graph_iri, graph_nt FROM sosa_drift_snapshot"
         ).fetchone() == (1, None, None)
+
+
+# Fixed, local SPARQL retrieval: authorization precedes evaluation and each
+# result retains graph/snapshot identity and qualified measurement evidence.
+def test_drift_store_query_measurement(tmp_path):
+    payload, source, reader = drift_input()
+    store = SqliteDriftStore(tmp_path / "query.sqlite")
+    key = (source.record_iri, source.snapshot_iri)
+    with pytest.raises(PermissionError):
+        store.query_measurement(*key, reader)
+    store.register(source, payload)
+    with pytest.raises(PermissionError):
+        store.query_measurement(*key, reader)
+    graph = store.ingest(*key, reader)
+    other = replace(source, tenant="tenant-b", readers=frozenset({"carol"}))
+    other_reader = replace(reader, tenant="tenant-b", principal="carol")
+    store.register(other, payload)
+    other_graph = store.ingest(*key, other_reader)
+    iri, row = store.query_measurement(*key, reader)
+    assert iri == graph.identifier != other_graph.identifier
+    assert row.observation == only_obs(graph)
+    assert row.feature == EX.feature
+    assert row.property == graph.value(row.observation, SOSA.observedProperty)
+    assert row.value.toPython() == Decimal("0.42")
+    assert row.unit == EX.dimensionless and row.time.toPython() == NOW
+    assert row.sensor == EX.sensor and row.procedure == EX.procedure
+    assert row.record == EX.record and row.snapshot == EX.snapshot
+    assert row.run == EX.run and row.baseline == EX.baseline
+    assert row.digest == Literal(source.sha256)
+    assert store.query_measurement(*key, other_reader)[0] == other_graph.identifier
+    for denied in (replace(reader, tenant="tenant-b"), replace(reader, principal="mallory"),
+                   replace(reader, clearance="Internal")):
+        with pytest.raises(PermissionError):
+            store.query_measurement(*key, denied)
+    assert store.revoke(source.tenant, *key)
+    with pytest.raises(PermissionError):
+        store.query_measurement(*key, reader)
+    assert store.query_measurement(*key, other_reader)[0] == other_graph.identifier
+
+
+@pytest.mark.parametrize("ambiguous", [False, True])
+def test_drift_store_query_rejects_missing_or_ambiguous_measurement(tmp_path, ambiguous):
+    payload, source, reader = drift_input()
+    path = tmp_path / "invalid-query.sqlite"
+    store = SqliteDriftStore(path)
+    key = (source.record_iri, source.snapshot_iri)
+    store.register(source, payload)
+    graph = store.ingest(*key, reader)
+    obs = only_obs(graph)
+    if ambiguous:
+        graph.add((obs, SOSA.hasSimpleResult, Literal(Decimal("0.99"))))
+    else:
+        graph.remove((obs, LOCAL.sourceSnapshot, None))
+    # Simulate an invalid stored graph via privileged out-of-band modification.
+    with sqlite3.connect(path) as db:
+        db.execute("UPDATE sosa_drift_snapshot SET graph_nt=?",
+                   (graph.serialize(format="nt"),))
+    with pytest.raises(DriftGraphConflict, match="exactly one"):
+        store.query_measurement(*key, reader)

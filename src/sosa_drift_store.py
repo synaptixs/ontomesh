@@ -122,6 +122,43 @@ class _DriftStore:
                 raise PermissionError("drift source access denied")
             return Graph(identifier=_iri(iri)).parse(data=nt, format="nt")
 
+    def query_measurement(self, record_iri: str, snapshot_iri: str, reader: DriftReader):
+        """Return (graph IRI, RDFLib ResultRow) for one authorized PSI snapshot.
+
+        The fixed SELECT runs only on a detached, authorized graph. No raw
+        query, dataset clauses, remote SERVICE, updates or caller-controlled
+        predicates are accepted. Revocation is checked at snapshot acquisition;
+        it cannot recall a snapshot already released by read_graph.
+        """
+        graph = self.read_graph(record_iri, snapshot_iri, reader)
+        rows = list(graph.query("""
+            PREFIX sosa: <http://www.w3.org/ns/sosa/>
+            PREFIX prov: <http://www.w3.org/ns/prov#>
+            PREFIX local: <https://ontology.example.com/enterprise/sosa-projection/>
+            SELECT ?observation ?feature ?property ?value ?unit ?time
+                   ?sensor ?procedure ?record ?snapshot ?run ?baseline ?digest
+            WHERE {
+                ?observation a sosa:Observation ;
+                    sosa:hasFeatureOfInterest ?feature ;
+                    sosa:observedProperty ?property ;
+                    sosa:hasSimpleResult ?value ;
+                    local:resultUnit ?unit ;
+                    sosa:resultTime ?time ;
+                    sosa:madeBySensor ?sensor ;
+                    sosa:usedProcedure ?procedure ;
+                    local:sourceRecord ?record ;
+                    local:sourceSnapshot ?snapshot ;
+                    prov:wasDerivedFrom ?record ;
+                    prov:wasGeneratedBy ?run .
+                ?run prov:used ?baseline .
+                ?record local:sourceSha256 ?digest .
+            }
+            LIMIT 2
+        """, initBindings={"record": _iri(record_iri), "snapshot": _iri(snapshot_iri)}))
+        if len(rows) != 1:
+            raise DriftGraphConflict("expected exactly one qualified measurement")
+        return graph.identifier, rows[0]
+
     def revoke(self, tenant: str, record_iri: str, snapshot_iri: str) -> bool:
         """Trusted, permanent snapshot revocation; no physical deletion."""
         key = self._key(tenant, record_iri, snapshot_iri)

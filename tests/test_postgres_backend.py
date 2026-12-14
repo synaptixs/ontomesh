@@ -421,3 +421,38 @@ def test_sosa_drift_postgres_revocation_serializes(sosa_drift_pg, monkeypatch):
         with pytest.raises(PermissionError):
             op(*key, reader)
     assert not writer.register(source, payload)
+
+
+def test_sosa_drift_postgres_query_measurement(sosa_drift_pg):
+    from dataclasses import replace
+    from decimal import Decimal
+    from rdflib import Literal, URIRef
+
+    _, backend = sosa_drift_pg
+    payload, source, reader = _sosa_drift_input()
+    key = (source.record_iri, source.snapshot_iri)
+    backend.register(source, payload)
+    with pytest.raises(PermissionError):
+        backend.query_measurement(*key, reader)
+    graph = backend.ingest(*key, reader)
+    other = replace(source, tenant="tenant-b", readers=frozenset({"carol"}))
+    other_reader = replace(reader, tenant="tenant-b", principal="carol")
+    backend.register(other, payload)
+    other_graph = backend.ingest(*key, other_reader)
+    iri, row = backend.query_measurement(*key, reader)
+    assert iri == graph.identifier != other_graph.identifier
+    assert row.value.toPython() == Decimal("0.42")
+    assert row.record == URIRef(source.record_iri)
+    assert row.snapshot == URIRef(source.snapshot_iri)
+    assert row.digest == Literal(source.sha256)
+    assert row.run == URIRef(source.run_iri)
+    assert row.baseline == URIRef(source.baseline_iri)
+    assert backend.query_measurement(*key, other_reader)[0] == other_graph.identifier
+    for denied in (replace(reader, tenant="tenant-b"), replace(reader, principal="mallory"),
+                   replace(reader, clearance="Internal")):
+        with pytest.raises(PermissionError):
+            backend.query_measurement(*key, denied)
+    assert backend.revoke(source.tenant, *key)
+    with pytest.raises(PermissionError):
+        backend.query_measurement(*key, reader)
+    assert backend.query_measurement(*key, other_reader)[0] == other_graph.identifier
