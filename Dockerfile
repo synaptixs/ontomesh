@@ -30,7 +30,17 @@
 
 
 # ── Stage 1: builder ───────────────────────────────────────────────────
-FROM python:3.12-slim AS builder
+# Shared patched stable base keeps builder and runtime ABI aligned.
+# Upgrade installed OS packages from the official Debian repositories rather
+# than assuming a recently pulled base already contains security updates.
+FROM python:3.12-slim-trixie AS patched-base
+RUN apt-get update \
+ && apt-get upgrade -y --no-install-recommends \
+ && rm -rf /var/lib/apt/lists/*
+# Remediate bootstrap Python packaging tools in the base interpreter too.
+RUN python -m pip install --no-cache-dir --upgrade pip==26.3.1 setuptools==84.2.1
+
+FROM patched-base AS builder
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -59,12 +69,13 @@ COPY . .
 # Install core + wizard extra in one shot.  Editable so console scripts
 # (ontoforge, ontoforge-wizard, ontoforge-onboard) land on PATH and the
 # python files stay readable for debugging.
-RUN pip install --upgrade pip \
- && pip install -e ".[wizard]"
+RUN python -m pip install --upgrade pip==26.3.1 setuptools==84.2.1 \
+ && python -m pip install -e ".[wizard]" \
+ && python -m pip check
 
 
 # ── Stage 2: runtime ───────────────────────────────────────────────────
-FROM python:3.12-slim AS runtime
+FROM patched-base AS runtime
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \

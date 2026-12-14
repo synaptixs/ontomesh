@@ -408,8 +408,12 @@ jobs:
           printf '%s\n' "$GITHUB_RUN_ID" > image-evidence/run-id.txt
           context=$(mktemp -d "$RUNNER_TEMP/ontomesh-image.XXXXXX")
           git archive HEAD | tar -x -C "$context"
-          docker buildx build --platform linux/${{ matrix.arch }} --load --tag ontomesh-preflight:local "$context"
+          docker buildx build --pull --platform linux/${{ matrix.arch }} --load --tag ontomesh-preflight:local "$context"
           docker image inspect ontomesh-preflight:local > image-evidence/image.json
+          docker run --rm --network none --entrypoint dpkg-query ontomesh-preflight:local -W > image-evidence/os-packages.txt
+          docker run --rm --network none --entrypoint /usr/local/bin/python ontomesh-preflight:local -m pip list --format=json > image-evidence/base-python-packages.json
+          docker run --rm --network none --entrypoint /opt/venv/bin/python ontomesh-preflight:local -m pip list --format=json > image-evidence/venv-python-packages.json
+          docker run --rm --network none --entrypoint /opt/venv/bin/python ontomesh-preflight:local -m pip check
           test "$(docker image inspect --format '{{.Architecture}}' ontomesh-preflight:local)" = "${{ matrix.arch }}"
       - name: Verify default image version, nonroot user and legacy health
         run: |
