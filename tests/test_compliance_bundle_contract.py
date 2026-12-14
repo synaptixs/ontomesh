@@ -325,3 +325,170 @@ def test_strict_rejects_signed_incomplete_manifest(exported, tmp_path):
                 data = _json(doc)
             changed.writestr(name, data)
     assert not _strict(target, key, hashlib.sha256(target.read_bytes()).hexdigest())["ok"]
+
+
+# Trusted policy resolution: synthetic snapshots are provisioned separately
+# from the ZIP and exercise the actual exporter and production strict API.
+@pytest.fixture
+def trusted_policy(exported, tmp_path, monkeypatch):
+    from datetime import datetime, timezone
+
+    _, key, digest = exported
+    monkeypatch.setattr(strict, "_utcnow",
+                        lambda: datetime(2026, 6, 1, tzinfo=timezone.utc))
+    window = {"valid_from": "2026-01-01T00:00:00+00:00",
+              "valid_until": "2027-01-01T00:00:00+00:00"}
+    policy = {
+        "schema": "ontomesh-compliance-trust-v1", **window,
+        "artifacts": {"artifact-1": {
+            "active": True, "signer_iri": SIGNER,
+            "key_id": "key-1", "sha256": digest,
+        }},
+        "signers": {SIGNER: {"keys": {"key-1": {
+            "active": True, "public_key": key, **window,
+        }}}},
+    }
+    return tmp_path / "trusted-policy.json", policy
+
+
+def _registered(exported, trusted_policy, artifact_id="artifact-1"):
+    path, _key, _digest = exported
+    policy_path, policy = trusted_policy
+    policy_path.write_text(json.dumps(policy))
+    return strict.verify_registered_bundle(path, policy_path=policy_path,
+                                           artifact_id=artifact_id)
+
+
+def test_registered_verification_uses_external_snapshot(exported, trusted_policy):
+    result = _registered(exported, trusted_policy)
+    assert result["ok"] and result["sha256"] == exported[2]
+
+
+@pytest.mark.parametrize("scenario", [
+    "revoked-key", "revoked-artifact", "unknown-artifact", "blank-artifact",
+    "unknown-signer", "unknown-key", "wrong-key", "wrong-digest",
+    "expired-policy", "future-policy", "expired-key", "future-key",
+    "naive-window", "invalid-window", "wrong-schema", "missing-keys",
+    "nonboolean-active", "null-policy",
+])
+def test_registered_policy_fails_closed(exported, trusted_policy, scenario):
+    policy_path, policy = trusted_policy
+    artifact = policy["artifacts"]["artifact-1"]
+    key = policy["signers"][SIGNER]["keys"]["key-1"]
+    artifact_id = "artifact-1"
+    if scenario == "revoked-key":
+        key["active"] = False
+    elif scenario == "revoked-artifact":
+        artifact["active"] = False
+    elif scenario == "unknown-artifact":
+        artifact_id = "unknown"
+    elif scenario == "blank-artifact":
+        artifact_id = " "
+    elif scenario == "unknown-signer":
+        artifact["signer_iri"] = "urn:unknown"
+    elif scenario == "unknown-key":
+        artifact["key_id"] = "unknown"
+    elif scenario == "wrong-key":
+        _, key["public_key"] = _crypto.generate_keypair()
+    elif scenario == "wrong-digest":
+        artifact["sha256"] = "0" * 64
+    elif scenario == "expired-policy":
+        policy["valid_until"] = "2026-06-01T00:00:00+00:00"
+    elif scenario == "future-policy":
+        policy["valid_from"] = "2026-06-02T00:00:00+00:00"
+    elif scenario == "expired-key":
+        key["valid_until"] = "2026-06-01T00:00:00+00:00"
+    elif scenario == "future-key":
+        key["valid_from"] = "2026-06-02T00:00:00+00:00"
+    elif scenario == "naive-window":
+        key["valid_from"] = "2026-01-01T00:00:00"
+    elif scenario == "invalid-window":
+        key["valid_from"] = "invalid"
+    elif scenario == "wrong-schema":
+        policy["schema"] = "unsupported"
+    elif scenario == "missing-keys":
+        del policy["signers"]
+    elif scenario == "nonboolean-active":
+        key["active"] = 1
+    elif scenario == "null-policy":
+        policy = None
+    assert _registered(exported, (policy_path, policy), artifact_id)["ok"] is False
+
+
+@pytest.mark.parametrize("raw", [
+    b"not json", b'{"schema":"duplicate","schema":"other"}',
+    b"[" * 2000 + b"]" * 2000,
+    b'{"schema":NaN}',
+])
+def test_registered_rejects_malformed_policy(exported, trusted_policy, raw):
+    policy_path, _ = trusted_policy
+    policy_path.write_bytes(raw)
+    assert not strict.verify_registered_bundle(
+        exported[0], policy_path=policy_path, artifact_id="artifact-1")["ok"]
+
+
+def test_registered_missing_and_oversized_policy(exported, trusted_policy, monkeypatch):
+    policy_path, policy = trusted_policy
+    assert not strict.verify_registered_bundle(
+        exported[0], policy_path=policy_path, artifact_id="artifact-1")["ok"]
+    monkeypatch.setattr(strict, "MAX_TRUST_POLICY", 1)
+    assert not _registered(exported, (policy_path, policy))["ok"]
+
+
+def test_registered_rotation_and_revocation(exported, trusted_policy):
+    policy_path, policy = trusted_policy
+    keys = policy["signers"][SIGNER]["keys"]
+    keys["key-2"] = dict(keys["key-1"])
+    _, keys["key-2"]["public_key"] = _crypto.generate_keypair()
+    assert _registered(exported, (policy_path, policy))["ok"]
+    keys["key-1"]["active"] = False
+    assert not _registered(exported, (policy_path, policy))["ok"]
+    policy["artifacts"]["artifact-1"]["key_id"] = "key-2"
+    assert not _registered(exported, (policy_path, policy))["ok"]
+
+
+def test_registered_cli_exit_status(exported, trusted_policy, capsys):
+    policy_path, policy = trusted_policy
+    policy_path.write_text(json.dumps(policy))
+    args = [str(exported[0]), "--policy", str(policy_path),
+            "--artifact-id", "artifact-1"]
+    assert strict.main(args) == 0
+    assert json.loads(capsys.readouterr().out)["ok"]
+    policy["artifacts"]["artifact-1"]["active"] = False
+    policy_path.write_text(json.dumps(policy))
+    assert strict.main(args) == 1
+    assert not json.loads(capsys.readouterr().out)["ok"]
+
+
+def test_registered_module_entrypoint(exported, trusted_policy, monkeypatch, capsys):
+    import runpy
+    import sys
+
+    policy_path, policy = trusted_policy
+    # Broad validity for the entrypoint's real system clock.
+    policy["valid_from"] = "2000-01-01T00:00:00+00:00"
+    policy["valid_until"] = "2099-01-01T00:00:00+00:00"
+    policy["signers"][SIGNER]["keys"]["key-1"].update(
+        valid_from=policy["valid_from"], valid_until=policy["valid_until"])
+    policy_path.write_text(json.dumps(policy))
+    monkeypatch.setattr(sys, "argv", ["strict_bundle", str(exported[0]),
+                        "--policy", str(policy_path), "--artifact-id", "artifact-1"])
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", message=".*found in sys.modules.*",
+                                category=RuntimeWarning)
+        with pytest.raises(SystemExit) as exc:
+            runpy.run_module("compliance.strict_bundle", run_name="__main__")
+    assert exc.value.code == 0
+    assert json.loads(capsys.readouterr().out)["ok"]
+
+
+def test_strict_rejects_deeply_nested_archive_json(exported, tmp_path):
+    source, key, _ = exported
+    target = tmp_path / "deep.zip"
+    with zipfile.ZipFile(source) as original, zipfile.ZipFile(target, "w") as changed:
+        for name in original.namelist():
+            data = original.read(name)
+            if name == "evidence.jsonld":
+                data = b"[" * 2000 + b"]" * 2000
+            changed.writestr(name, data)
+    assert not _strict(target, key, hashlib.sha256(target.read_bytes()).hexdigest())["ok"]

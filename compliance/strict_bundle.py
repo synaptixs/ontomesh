@@ -6,6 +6,7 @@ the archive. This is not a key registry or a compliance certification.
 """
 from __future__ import annotations
 
+import argparse
 import base64
 import hashlib
 import io
@@ -13,6 +14,7 @@ import json
 import re
 import zipfile
 import zlib
+from datetime import datetime, timezone
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
@@ -127,7 +129,80 @@ def verify_bundle_strict(bundle_path, *, expected_signer: str,
                 "signer_iri": expected_signer, "sha256": expected_sha256}
     except (InvalidSignature, ValueError, TypeError, KeyError, AttributeError,
             OSError, RuntimeError, NotImplementedError, zipfile.BadZipFile,
-            zlib.error, OverflowError) as exc:
+            zlib.error, OverflowError, RecursionError) as exc:
         # Do not echo untrusted paths, keys or document contents to logs.
         return {"ok": False, "reason": "strict verification failed",
                 "error_type": type(exc).__name__}
+
+
+# An operator-provisioned trust snapshot is distinct from the archive.
+# It must be authenticated and protected against rollback by its provisioner.
+MAX_TRUST_POLICY = 1024 * 1024
+
+
+def _utcnow():
+    return datetime.now(timezone.utc)
+
+
+def _valid_window(record, now):
+    start = datetime.fromisoformat(record["valid_from"])
+    end = datetime.fromisoformat(record["valid_until"])
+    _require(start.tzinfo is not None and end.tzinfo is not None and
+             start <= now < end, "invalid or inactive trust window")
+
+
+def verify_registered_bundle(bundle_path, *, policy_path, artifact_id: str) -> dict:
+    """Resolve pins from a separately authenticated, operator-controlled snapshot.
+
+    The caller must provision the policy via a trusted channel, enforce its
+    filesystem permissions and prevent rollback to older policy snapshots.
+    The artifact ID comes from that trusted workflow, never from the ZIP.
+    This is current-time verification; revoked keys cannot verify old bundles
+    under this policy. No network lookup or legacy verification fallback.
+    """
+    try:
+        _require(isinstance(artifact_id, str) and bool(artifact_id.strip()),
+                 "missing trusted artifact identifier")
+        with open(policy_path, "rb") as source:
+            raw = source.read(MAX_TRUST_POLICY + 1)
+        _require(len(raw) <= MAX_TRUST_POLICY, "trust policy size limit")
+        policy = json.loads(raw, object_pairs_hook=_unique_object)
+        _json(policy)
+        _require(policy["schema"] == "ontomesh-compliance-trust-v1",
+                 "unsupported trust policy")
+        now = _utcnow()
+        _valid_window(policy, now)
+        artifact = policy["artifacts"][artifact_id]
+        _require(artifact["active"] is True, "inactive artifact")
+        signer = artifact["signer_iri"]
+        key = policy["signers"][signer]["keys"][artifact["key_id"]]
+        _require(key["active"] is True, "inactive key")
+        _valid_window(key, now)
+        return verify_bundle_strict(
+            bundle_path, expected_signer=signer,
+            expected_public_key=key["public_key"],
+            expected_sha256=artifact["sha256"],
+        )
+    except (ValueError, TypeError, KeyError, AttributeError, OSError,
+            OverflowError, RecursionError) as exc:
+        return {"ok": False, "reason": "trust policy verification failed",
+                "error_type": type(exc).__name__}
+
+
+def main(argv=None):
+    """Opt-in strict verifier CLI; exit nonzero on rejected evidence."""
+    parser = argparse.ArgumentParser(description="Verify a registered compliance archive")
+    parser.add_argument("bundle")
+    parser.add_argument("--policy", required=True,
+                        help="Separately authenticated operator trust snapshot")
+    parser.add_argument("--artifact-id", required=True,
+                        help="Independently supplied artifact identifier")
+    args = parser.parse_args(argv)
+    result = verify_registered_bundle(args.bundle, policy_path=args.policy,
+                                      artifact_id=args.artifact_id)
+    print(json.dumps(result, sort_keys=True))
+    return 0 if result["ok"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
