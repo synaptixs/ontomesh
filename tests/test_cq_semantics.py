@@ -192,3 +192,64 @@ def test_cq_vec01_rejects_invalid_class_metadata(value):
     assert [(str(row.record), str(row["index"])) for row in graph.query(query)] == [
         ("urn:cq:bad", "urn:cq:index")
     ]
+
+
+@pytest.mark.parametrize("scenario", [
+    "valid", "missing", "duplicate", "multi", "empty", "invalid-tier",
+    "extension", "legacy",
+])
+def test_cq_rt01_materialized_registry_mapping_and_cardinality(scenario):
+    from pathlib import Path
+    from rdflib import Graph, Literal, Namespace, RDF
+
+    query = (Path(__file__).resolve().parent / "sparql" /
+             "CQ-RT-01-flavor-registry.sparql").read_text(encoding="utf-8")
+    ent = Namespace("https://ontology.example.com/enterprise/")
+    tmf = Namespace("https://ontology.example.com/tmf/")
+    ex = Namespace("urn:cq:")
+    names = ("network-ops", "billing", "compliance", "customer", "fault-management")
+    graph = Graph()
+    for name in names:
+        subject = ex[name]
+        graph.add((subject, RDF.type, ent.RuntimeFlavor))
+        graph.add((subject, ent.hasName, Literal(name)))
+        # Mirror the generated enterprise ABox: the row classification is
+        # distinct from the runtime policy tier (billing is Confidential).
+        graph.add((subject, ent.sensitivityTier, ent.Internal))
+        graph.add((subject, ent.hasSensitivityTier,
+                   Literal("Confidential" if name == "billing" else "Internal")))
+        graph.add((subject, ent.hasOwlClasses, Literal('["Alarm"]')))
+        graph.add((subject, ent.hasDbTables, Literal('["alarm"]')))
+
+    if scenario == "missing":
+        graph.remove((ex["billing"], ent.hasName, None))
+    elif scenario == "duplicate":
+        graph.add((ex.duplicate, RDF.type, ent.RuntimeFlavor))
+        graph.add((ex.duplicate, ent.hasName, Literal("billing")))
+    elif scenario == "multi":
+        graph.add((ex["billing"], ent.hasName, Literal("customer")))
+    elif scenario == "empty":
+        graph.set((ex["billing"], ent.hasOwlClasses, Literal("[]")))
+    elif scenario == "invalid-tier":
+        graph.set((ex["billing"], ent.hasSensitivityTier, Literal("Unknown")))
+    elif scenario == "extension":
+        graph.add((ex.extension, RDF.type, ent.RuntimeFlavor))
+        graph.add((ex.extension, ent.hasName, Literal("clinical-research")))
+    elif scenario == "legacy":
+        graph = Graph()
+        graph.add((ex.legacy, RDF.type, tmf.RuntimeFlavor))
+        graph.add((ex.legacy, tmf.sensitivityTier, Literal("Internal")))
+        graph.add((ex.legacy, tmf.hasOwlClasses, Literal("Alarm")))
+        graph.add((ex.legacy, tmf.hasDbTables, Literal("alarm")))
+
+    actual = [(str(row.flavor), str(row.sensitivityTier)) for row in graph.query(query)]
+    if scenario in ("valid", "extension"):
+        assert len(actual) == 5
+        assert set(actual) == {
+            (str(ex[name]), "Confidential" if name == "billing" else "Internal")
+            for name in names
+        }
+    elif scenario == "legacy":
+        assert actual == [("urn:cq:legacy", "Internal")]
+    else:
+        assert actual == []

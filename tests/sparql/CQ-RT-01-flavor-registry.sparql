@@ -11,22 +11,60 @@
 # Validates: FlavorRegistry correctness; runtime_flavor table population.
 
 PREFIX : <https://ontology.example.com/tmf/>
+PREFIX ent: <https://ontology.example.com/enterprise/>
 PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
 PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
 
 SELECT ?flavor ?sensitivityTier ?owlClasses ?dbTables
 WHERE {
-  ?flavor a :RuntimeFlavor ;
-          :sensitivityTier ?sensitivityTier ;
-          :hasOwlClasses      ?owlClasses ;
-          :hasDbTables        ?dbTables .
+  {
+    # Preserve the original TMF representation and its row semantics.
+    ?flavor a :RuntimeFlavor ;
+            :sensitivityTier ?sensitivityTier ;
+            :hasOwlClasses ?owlClasses ;
+            :hasDbTables ?dbTables .
+    FILTER(?sensitivityTier IN ("Public", "Internal", "Confidential", "Restricted"))
+    FILTER(?owlClasses != "" && ?dbTables != "")
+  }
+  UNION
+  {
+    # The generated enterprise ABox uses hasSensitivityTier for the
+    # runtime policy, not the sensitivityTier classification of the RDF row.
+    ?flavor a ent:RuntimeFlavor ;
+            ent:hasName ?name ;
+            ent:hasSensitivityTier ?sensitivityTier ;
+            ent:hasOwlClasses ?owlClasses ;
+            ent:hasDbTables ?dbTables .
+    VALUES ?name { "network-ops" "billing" "compliance" "customer" "fault-management" }
+    FILTER(?sensitivityTier IN ("Public", "Internal", "Confidential", "Restricted"))
+    FILTER(isLiteral(?owlClasses) && isLiteral(?dbTables))
+    FILTER(REGEX(STR(?owlClasses), '^\\s*\\[\\s*"[^"\\s][^"]*"') &&
+           REGEX(STR(?dbTables), '^\\s*\\[\\s*"[^"\\s][^"]*"'))
 
-  # Require that all three critical properties are non-empty
-  FILTER(BOUND(?sensitivityTier) && ?sensitivityTier != "")
-  FILTER(BOUND(?owlClasses)      && ?owlClasses != "")
-  FILTER(BOUND(?dbTables)        && ?dbTables != "")
+    # Count canonical name/subject pairs before filtering metadata, so an
+    # incomplete duplicate or one subject with multiple names cannot hide.
+    { SELECT (COUNT(*) AS ?pairs) (COUNT(DISTINCT ?member) AS ?members)
+             (COUNT(DISTINCT ?canonicalName) AS ?names)
+      WHERE {
+        ?member a ent:RuntimeFlavor ; ent:hasName ?canonicalName .
+        VALUES ?canonicalName { "network-ops" "billing" "compliance" "customer" "fault-management" }
+      }
+    }
+    FILTER(?pairs = 5 && ?members = 5 && ?names = 5)
 
-  # Tier must be from the allowed set
-  FILTER(?sensitivityTier IN ("Public", "Internal", "Confidential", "Restricted"))
+    # Require at least one qualifying metadata tuple for every canonical
+    # member. Do not interpret a subset of valid rows as a complete registry.
+    FILTER NOT EXISTS {
+      ?required a ent:RuntimeFlavor ; ent:hasName ?requiredName .
+      VALUES ?requiredName { "network-ops" "billing" "compliance" "customer" "fault-management" }
+      FILTER NOT EXISTS {
+        ?required ent:hasSensitivityTier ?tier ; ent:hasOwlClasses ?classes ; ent:hasDbTables ?tables .
+        FILTER(?tier IN ("Public", "Internal", "Confidential", "Restricted"))
+        FILTER(isLiteral(?classes) && isLiteral(?tables))
+        FILTER(REGEX(STR(?classes), '^\\s*\\[\\s*"[^"\\s][^"]*"') &&
+               REGEX(STR(?tables), '^\\s*\\[\\s*"[^"\\s][^"]*"'))
+      }
+    }
+  }
 }
 ORDER BY ?sensitivityTier ?flavor
