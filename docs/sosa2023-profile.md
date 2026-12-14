@@ -271,3 +271,12 @@ compliance), and reconciliation of old and corrected results without
 discarding historical debt. Remote federation remains out of scope for
 the local measurement coordinator; these fixtures do not authorize
 Restricted-tier exports.
+
+
+### CQ semantic diagnostic sidecar (experimental, additive)
+
+All 43 tracked CQ query bodies were reviewed at parent `2514af013edc8b7e03008bf386c9d051e679c2fc`. The inventory distinguishes 20 violation-returning queries (CMP, EVO, FED, VEC), 15 positive-result queries, seven optional-result queries, and one unvalidated temporal query (CQ-MEM-05 has no target-time filter). In particular, the EVO queries are violation queries despite their "may be empty" headers; CQ-008 is genuinely optional. The original CSV, historical status counts, baseline and gates remain unchanged.
+
+The new deterministic sidecar retains every legacy outcome and row count, rejects missing/duplicate/unknown CQ IDs, treats ERROR and SKIPPED as blocking, and blocks any observed violation even if the original evaluator called it PASS. A positive-result row is only RESULT_PRESENT, not proof of universal coverage. Zero violation rows or optional zero rows are INSUFFICIENT_EVIDENCE, never PASS. Missing required rows remain MISSING_REQUIRED_RESULTS and existing historical debt is not excused. No runtime scope proof is inferred from the heuristic ABox flag. The separate artifact is intentionally not fed into the historical scorecard yet.
+
+Known query defects beyond scoring require further fixture-driven repair: CMP-01 currently intersects two missing-link conditions rather than testing either gap; CMP-02 does not restrict to SHACL-passed records; CMP-03 checks string lengths, not signature verification; EVO-02 can omit records missing candidate Turtle; MEM-05 lacks an as-of timestamp; RT-01 does not establish exactly five distinct flavors; VEC-01 checks string length, not OWL IRI resolution. These are not claimed fixed. Existing independent synthetic security tests cover FED-02, FED-03, CMP-05 and CQ-008; further per-query population witnesses and negative fixtures are required before replacing the legacy evaluator or claiming deployment compliance.
