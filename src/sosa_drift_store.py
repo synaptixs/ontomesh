@@ -37,37 +37,8 @@ class DriftGraphConflict(ValueError):
     """An immutable source or graph would be changed."""
 
 
-class SqliteDriftStore:
-    """File-backed reference backend, with one transaction per operation.
-
-    Use a server-owned local database path. BEGIN IMMEDIATE serializes
-    registration, publication, read authorization and revocation across
-    connections. A returned graph is a detached, authorized snapshot;
-    revocation cannot recall data already released to a caller.
-    """
-
-    def __init__(self, path):
-        self._path = path
-        with self._transaction() as db:
-            db.execute("""
-                CREATE TABLE IF NOT EXISTS sosa_drift_snapshot (
-                    tenant TEXT NOT NULL,
-                    record_iri TEXT NOT NULL,
-                    snapshot_iri TEXT NOT NULL,
-                    metadata TEXT NOT NULL,
-                    payload BLOB NOT NULL,
-                    revoked INTEGER NOT NULL DEFAULT 0,
-                    graph_iri TEXT,
-                    graph_nt TEXT,
-                    PRIMARY KEY (tenant, record_iri, snapshot_iri)
-                )
-            """)
-
-    @contextmanager
-    def _transaction(self):
-        with closing(sqlite3.connect(self._path, timeout=10)) as db, db:
-            db.execute("BEGIN IMMEDIATE")
-            yield db
+class _DriftStore:
+    """Shared policy and publication logic for trusted transactional backends."""
 
     @staticmethod
     def _key(tenant, record_iri, snapshot_iri):
@@ -81,7 +52,7 @@ class SqliteDriftStore:
             raise ValueError("source digest mismatch")
         key = self._key(source.tenant, source.record_iri, source.snapshot_iri)
         metadata = _metadata(source)
-        with self._transaction() as db:
+        with self._transaction(key) as db:
             existing = db.execute(
                 "SELECT metadata, payload FROM sosa_drift_snapshot "
                 "WHERE tenant=? AND record_iri=? AND snapshot_iri=?", key
@@ -112,12 +83,12 @@ class SqliteDriftStore:
     def _reader_key(record_iri, snapshot_iri, reader):
         if not reader.tenant or not reader.principal or reader.clearance not in _TIERS:
             raise PermissionError("drift source access denied")
-        return SqliteDriftStore._key(reader.tenant, record_iri, snapshot_iri)
+        return _DriftStore._key(reader.tenant, record_iri, snapshot_iri)
 
     def ingest(self, record_iri: str, snapshot_iri: str, reader: DriftReader) -> Graph:
         """Authorize, project and persist atomically; no partial publication."""
         key = self._reader_key(record_iri, snapshot_iri, reader)
-        with self._transaction() as db:
+        with self._transaction(key) as db:
             source = self._authorized_source(db, key, reader)
             payload, old_iri, old_nt = db.execute(
                 "SELECT payload, graph_iri, graph_nt FROM sosa_drift_snapshot "
@@ -141,7 +112,7 @@ class SqliteDriftStore:
     def read_graph(self, record_iri: str, snapshot_iri: str, reader: DriftReader) -> Graph:
         """Check current source policy before reading any graph content."""
         key = self._reader_key(record_iri, snapshot_iri, reader)
-        with self._transaction() as db:
+        with self._transaction(key) as db:
             self._authorized_source(db, key, reader)
             iri, nt = db.execute(
                 "SELECT graph_iri, graph_nt FROM sosa_drift_snapshot "
@@ -154,8 +125,41 @@ class SqliteDriftStore:
     def revoke(self, tenant: str, record_iri: str, snapshot_iri: str) -> bool:
         """Trusted, permanent snapshot revocation; no physical deletion."""
         key = self._key(tenant, record_iri, snapshot_iri)
-        with self._transaction() as db:
+        with self._transaction(key) as db:
             return db.execute(
                 "UPDATE sosa_drift_snapshot SET revoked=1 "
                 "WHERE tenant=? AND record_iri=? AND snapshot_iri=? AND revoked=0", key
             ).rowcount == 1
+
+
+class SqliteDriftStore(_DriftStore):
+    """File-backed reference backend, with one transaction per operation.
+
+    Use a server-owned local database path. BEGIN IMMEDIATE serializes
+    registration, publication, read authorization and revocation across
+    connections. A returned graph is a detached, authorized snapshot;
+    revocation cannot recall data already released to a caller.
+    """
+
+    def __init__(self, path):
+        self._path = path
+        with self._transaction() as db:
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS sosa_drift_snapshot (
+                    tenant TEXT NOT NULL,
+                    record_iri TEXT NOT NULL,
+                    snapshot_iri TEXT NOT NULL,
+                    metadata TEXT NOT NULL,
+                    payload BLOB NOT NULL,
+                    revoked INTEGER NOT NULL DEFAULT 0,
+                    graph_iri TEXT,
+                    graph_nt TEXT,
+                    PRIMARY KEY (tenant, record_iri, snapshot_iri)
+                )
+            """)
+
+    @contextmanager
+    def _transaction(self, key=None):
+        with closing(sqlite3.connect(self._path, timeout=10)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            yield db

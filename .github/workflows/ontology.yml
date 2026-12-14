@@ -306,7 +306,7 @@ jobs:
           )
           PY
           python -m pytest -q tests/test_postgres_backend.py tests/test_events_bus_redis.py \
-            --strict-markers --junitxml=service-evidence/junit.xml
+            --strict-markers --junitxml=service-evidence/junit.xml --cov=src.sosa_drift_postgres --cov-branch --cov-report=term-missing --cov-report=json:service-evidence/coverage.json
       - name: Reject skipped, missing or nonpassing service tests
         if: always()
         run: |
@@ -319,17 +319,27 @@ jobs:
           pg = [c for c in cases if c.get("classname", "").endswith("test_postgres_backend")]
           live_pg = [c for c in pg if "[postgres]" in c.get("name", "")]
           redis = [c for c in cases if c.get("classname", "").endswith("test_events_bus_redis")]
+          drift = [c for c in pg if c.get("name", "").startswith("test_sosa_drift_postgres_")]
           nonpassing = [
               c.get("classname", "") + "::" + c.get("name", "")
               for c in cases
               if any(c.find(tag) is not None for tag in ("skipped", "failure", "error"))
           ]
           report = dict(total=len(cases), postgres_suite=len(pg), live_postgres=len(live_pg),
-                        redis_suite=len(redis), nonpassing=nonpassing)
+                        redis_suite=len(redis), drift_postgres=len(drift), nonpassing=nonpassing)
           (root / "summary.json").write_text(json.dumps(report, indent=2, sort_keys=True))
           print(json.dumps(report, indent=2))
-          if not live_pg or not redis or nonpassing:
+          if not live_pg or not redis or len(drift) < 5 or nonpassing:
               raise SystemExit("Live service tests missing, skipped or nonpassing")
+          coverage = json.loads((root / "coverage.json").read_text())["files"]
+          matches = [v["summary"] for k, v in coverage.items() if k.endswith("sosa_drift_postgres.py")]
+          if len(matches) != 1:
+              raise SystemExit("Missing PostgreSQL drift storage coverage")
+          m = matches[0]
+          if (not m["num_statements"] or not m["num_branches"]
+                  or m["covered_lines"] / m["num_statements"] < 0.95
+                  or m["covered_branches"] / m["num_branches"] < 0.90):
+              raise SystemExit("PostgreSQL drift storage coverage below mandatory threshold")
           PY
       - name: Upload service test evidence
         if: always()

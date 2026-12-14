@@ -166,3 +166,31 @@ authorization, conflict and injected transaction rollback tests.
 PostgreSQL integration, graph query/federation enforcement, granular ACL
 updates, audit retention, encryption and production-scale validation remain
 future work.
+
+## Transactional PostgreSQL backend (opt-in)
+
+`src.sosa_drift_postgres.PostgresDriftStore` shares the SQLite backend's
+immutable registration, projection, authorization, revocation and rollback
+implementation. It requires the existing postgres extra and a trusted DSN
+with a server-owned schema. A READ COMMITTED transaction obtains a stable
+per-snapshot advisory lock before reading policy or source bytes, including
+when the source row does not exist yet. Schema initialization takes a separate
+lock. Distinct snapshot keys can proceed independently; hash collisions only
+serialize unrelated work. All values remain bound SQL parameters. Lock and
+statement waits are bounded, and errors roll back the transaction.
+
+The mandatory PostgreSQL/Redis CI suite exercises a separate disposable
+schema per synthetic drift test: lifecycle, tenant and clearance isolation,
+rollback after a real database constraint violation, competing registrations
+and revocation during projection. New PostgreSQL tests cannot be skipped in
+CI; backend coverage is independently gated at 95% line and 90% branch.
+The existing full Python comparison continues to exclude the dedicated live
+service suites explicitly, with those suites enforced in the separate gate.
+
+Advisory locks require all writers to obey the same protocol. This is not
+an RLS policy, migration manager, deployment integration or triple store.
+Use trusted schema/DSN configuration and restrict direct table access; no
+connection pooling, automatic retries, distributed federation, performance
+claims or deployed monitor evidence are supplied. A PostgreSQL composite
+index has finite key length; unusually long identifiers may be rejected by
+the database, rather than silently truncated. Legacy defaults are unchanged.
