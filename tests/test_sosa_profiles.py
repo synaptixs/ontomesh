@@ -829,3 +829,155 @@ def test_drift_store_bad_measurement_not_published(tmp_path):
         store.ingest(*key, reader)
     with pytest.raises(PermissionError):
         store.read_graph(*key, reader)
+
+
+# Real file-backed, independent-connection concurrency tests. Barriers and
+# events coordinate workers; no sleeps or timing-based ordering assertions.
+def test_drift_store_concurrent_registration_and_ingestion(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    payload, source, reader = drift_input()
+    path = tmp_path / "concurrent.sqlite"
+    stores = [SqliteDriftStore(path) for _ in range(4)]
+    key = (source.record_iri, source.snapshot_iri)
+    ready = Barrier(len(stores))
+
+    def register(store):
+        ready.wait(timeout=10)
+        return store.register(source, payload)
+
+    def ingest(store):
+        ready.wait(timeout=10)
+        graph = store.ingest(*key, reader)
+        return graph.identifier, set(graph)
+
+    with ThreadPoolExecutor(max_workers=len(stores)) as pool:
+        jobs = [pool.submit(register, store) for store in stores]
+        assert sorted(job.result(timeout=20) for job in jobs) == [False, False, False, True]
+        ready = Barrier(len(stores))
+        jobs = [pool.submit(ingest, store) for store in stores]
+        results = [job.result(timeout=20) for job in jobs]
+
+    expected = project_drift_psi(payload, source, reader)
+    assert all(result == (expected.identifier, set(expected)) for result in results)
+    with sqlite3.connect(path) as db:
+        assert db.execute("SELECT count(*) FROM sosa_drift_snapshot").fetchone() == (1,)
+    assert set(stores[0].read_graph(*key, reader)) == set(expected)
+
+
+def test_drift_store_concurrent_conflicting_registration(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    payload, source, reader = drift_input()
+    path = tmp_path / "conflict.sqlite"
+    stores = [SqliteDriftStore(path), SqliteDriftStore(path)]
+    candidates = [source, replace(source, readers=frozenset({"mallory"}))]
+    ready = Barrier(2)
+
+    def register(index):
+        ready.wait(timeout=10)
+        try:
+            assert stores[index].register(candidates[index], payload)
+            return index
+        except DriftGraphConflict:
+            return None
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        jobs = [pool.submit(register, i) for i in range(2)]
+        winners = [result for job in jobs if (result := job.result(timeout=20)) is not None]
+    assert len(winners) == 1
+    winner = winners[0]
+    key = (source.record_iri, source.snapshot_iri)
+    other = replace(reader, principal="mallory")
+    authorized, denied = (reader, other) if winner == 0 else (other, reader)
+    graph = stores[0].ingest(*key, authorized)
+    with pytest.raises(PermissionError):
+        stores[1].ingest(*key, denied)
+    with pytest.raises(PermissionError):
+        stores[1].read_graph(*key, denied)
+    assert set(stores[1].read_graph(*key, authorized)) == set(graph)
+
+
+def test_drift_store_ingest_revocation_serialization(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    import src.sosa_drift_store as module
+
+    payload, source, reader = drift_input()
+    path = tmp_path / "revoke.sqlite"
+    writer, revoker = SqliteDriftStore(path), SqliteDriftStore(path)
+    key = (source.record_iri, source.snapshot_iri)
+    writer.register(source, payload)
+    projecting, release, revoke_started = Event(), Event(), Event()
+    original = module.project_drift_psi
+
+    def paused_projection(*args):
+        projecting.set()
+        if not release.wait(timeout=8):
+            raise AssertionError("projection was not released")
+        return original(*args)
+
+    def revoke():
+        revoke_started.set()
+        return revoker.revoke(source.tenant, *key)
+
+    monkeypatch.setattr(module, "project_drift_psi", paused_projection)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        ingestion = pool.submit(writer.ingest, *key, reader)
+        try:
+            assert projecting.wait(timeout=5)
+            # The ingestion transaction already owns the SQLite write lock.
+            # A separate connection cannot acquire it while projection is paused.
+            with sqlite3.connect(path, timeout=0) as probe:
+                with pytest.raises(sqlite3.OperationalError, match="locked"):
+                    probe.execute("BEGIN IMMEDIATE")
+            revocation = pool.submit(revoke)
+            assert revoke_started.wait(timeout=5)
+        finally:
+            release.set()
+        graph = ingestion.result(timeout=15)
+        assert revocation.result(timeout=15) is True
+
+    assert set(graph) == set(original(payload, source, reader))
+    for store in (writer, revoker):
+        with pytest.raises(PermissionError):
+            store.ingest(*key, reader)
+        with pytest.raises(PermissionError):
+            store.read_graph(*key, reader)
+        assert not store.register(source, payload)
+    with sqlite3.connect(path) as db:
+        revoked, iri = db.execute(
+            "SELECT revoked, graph_iri FROM sosa_drift_snapshot"
+        ).fetchone()
+    assert (revoked, iri) == (1, str(graph.identifier))
+
+
+def test_drift_store_concurrent_revocation_prevents_publication(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    payload, source, reader = drift_input()
+    path = tmp_path / "revoke-first.sqlite"
+    stores = [SqliteDriftStore(path) for _ in range(3)]
+    key = (source.record_iri, source.snapshot_iri)
+    stores[0].register(source, payload)
+    ready = Barrier(len(stores))
+
+    def revoke(store):
+        ready.wait(timeout=10)
+        return store.revoke(source.tenant, *key)
+
+    with ThreadPoolExecutor(max_workers=len(stores)) as pool:
+        jobs = [pool.submit(revoke, store) for store in stores]
+        assert sorted(job.result(timeout=20) for job in jobs) == [False, False, True]
+    for store in stores:
+        with pytest.raises(PermissionError):
+            store.ingest(*key, reader)
+        with pytest.raises(PermissionError):
+            store.read_graph(*key, reader)
+    with sqlite3.connect(path) as db:
+        assert db.execute(
+            "SELECT revoked, graph_iri, graph_nt FROM sosa_drift_snapshot"
+        ).fetchone() == (1, None, None)
