@@ -1115,3 +1115,102 @@ def test_federated_measurements_reject_duplicate_graph(tmp_path):
             [(alias, source.record_iri, source.snapshot_iri) for alias in ("a", "b")],
             reader, profile=DRIFT_QUERY_PROFILE,
             sources={alias: (DRIFT_QUERY_PROFILE, store) for alias in ("a", "b")})
+
+
+# Independently gate violation-query semantics on nonempty synthetic ABoxes.
+# The historical CQ ratchet uses a two-state expectation parser, so its
+# PASS/FAIL status alone is not evidence that these security CQs work.
+@pytest.mark.parametrize("filename,safe,violation,expected", [
+    (
+        "CQ-FED-02-no-restricted-at-boundary.sparql",
+        """
+        ex:ok a fed:FederationQueryLog ;
+            fed:partnerId "p1" ; fed:status "OK" ; fed:acceptedTier "Internal" .
+        ex:denied a fed:FederationQueryLog ;
+            fed:partnerId "p1" ; fed:status "DENIED" ; fed:acceptedTier "Restricted" .
+        """,
+        """
+        ex:leak a fed:FederationQueryLog ;
+            fed:partnerId "p1" ; fed:status "OK" ; fed:acceptedTier "Restricted" .
+        """,
+        {"queryLog": "urn:cq:leak", "partnerId": "p1", "tier": "Restricted"},
+    ),
+    (
+        "CQ-CMP-05-restricted-not-federated.sparql",
+        """
+        ex:local a tmf:ObservationRecord ; tmf:sensitivityTier "Restricted" .
+        ex:public a tmf:ObservationRecord ; tmf:sensitivityTier "Public" .
+        ex:query a fed:FederationQuery ; fed:queryId "q1" ;
+            fed:exportedResult ex:public .
+        """,
+        "ex:query fed:exportedResult ex:local .",
+        {"obs": "urn:cq:local", "tier": "Restricted", "queryId": "q1"},
+    ),
+    (
+        "CQ-FED-03-prov-attribution-complete.sparql",
+        """
+        ex:good a fed:FederatedResult ; fed:sourcePartner "p1" ;
+            fed:acceptedAt "2026-12-01T00:00:00Z"^^xsd:dateTime ;
+            prov:wasAttributedTo ex:agent .
+        """,
+        """
+        ex:unattributed a fed:FederatedResult ; fed:sourcePartner "p2" ;
+            fed:acceptedAt "2026-12-01T00:00:00Z"^^xsd:dateTime .
+        """,
+        {"row": "urn:cq:unattributed", "partnerId": "p2"},
+    ),
+])
+def test_historical_federation_violation_cq_semantics(
+    tmp_path, filename, safe, violation, expected
+):
+    from pathlib import Path
+    from src.sparql_tester import _run_rdflib
+
+    prefixes = """
+        @prefix ex: <urn:cq:> .
+        @prefix fed: <https://ontology.example.com/federation/> .
+        @prefix tmf: <https://ontology.example.com/tmf/> .
+        @prefix prov: <http://www.w3.org/ns/prov#> .
+        @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+    """
+    query = (Path(__file__).resolve().parent / "sparql" / filename).read_text(
+        encoding="utf-8"
+    )
+    fixture = tmp_path / "synthetic-cq.ttl"
+    fixture.write_text(prefixes + safe, encoding="utf-8")
+    result = _run_rdflib(query, [str(fixture)])
+    assert result["available"] and result["error"] is None
+    assert result["rows"] == []
+
+    fixture.write_text(prefixes + safe + violation, encoding="utf-8")
+    result = _run_rdflib(query, [str(fixture)])
+    assert result["available"] and result["error"] is None
+    assert result["rows"] == [
+        {name: {"value": value} for name, value in expected.items()}
+    ]
+
+
+def test_historical_low_confidence_cq_returns_only_below_threshold(tmp_path):
+    from pathlib import Path
+    from src.sparql_tester import _run_rdflib
+
+    query = (Path(__file__).resolve().parent / "sparql" /
+             "CQ-008-low-confidence-observations.sparql").read_text(encoding="utf-8")
+    fixture = tmp_path / "synthetic-confidence.ttl"
+    fixture.write_text("""
+        @prefix ex: <urn:cq:> .
+        @prefix ent: <https://ontology.example.com/enterprise/> .
+        ex:low a ent:ObservationRecord ; ent:refersToAsset ex:asset ;
+            ent:hasConfidenceScore 0.79 ; ent:hasDerivationMethod "test" .
+        ex:boundary a ent:ObservationRecord ; ent:refersToAsset ex:asset ;
+            ent:hasConfidenceScore 0.80 ; ent:hasDerivationMethod "test" .
+        ex:high a ent:ObservationRecord ; ent:refersToAsset ex:asset ;
+            ent:hasConfidenceScore 0.81 ; ent:hasDerivationMethod "test" .
+    """, encoding="utf-8")
+    result = _run_rdflib(query, [str(fixture)])
+    assert result["available"] and result["error"] is None
+    assert len(result["rows"]) == 1
+    row = result["rows"][0]
+    assert row["obs"]["value"] == "urn:cq:low"
+    assert row["asset"]["value"] == "urn:cq:asset"
+    assert row["confidence"]["value"] == "0.79"

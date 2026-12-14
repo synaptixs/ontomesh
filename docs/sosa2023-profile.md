@@ -242,3 +242,32 @@ result, including one acquired earlier within the same request. Stores
 and the registry must be trusted and configured by server code. Tests
 exercise synthetic sources in two independent SQLite databases and mixed
 live PostgreSQL/SQLite storage. Existing legacy paths are unchanged.
+
+
+## Historical CQ semantics: independent synthetic checks
+
+CI run #166 (PR head `31cb33bc1fd2fcf7fe2a7b9ad3773ce0415fd3ee`)
+still reports 33/43 failing CQs. Inspection of `src/sparql_tester.py`
+reveals a scoring defect independent of missing instance evidence:
+`Expected: empty` is interpreted as requiring a nonempty result, whereas
+`Expected: may be empty` is interpreted as requiring an empty result.
+For violation queries this can invert the meaning of success; for
+informational queries (e.g. CQ-008) either result can be legitimate.
+
+The strict profile suite now also executes the actual tracked CQ-FED-02,
+CQ-CMP-05, CQ-FED-03 and CQ-008 queries against synthetic ABoxes.
+For the three violation queries, a populated nonviolating graph must return
+zero rows, then an injected violation must return the exact expected
+bindings. CQ-008 must return only the observation strictly below 0.8, not
+the boundary or higher-confidence observation. The tests exercise the
+existing RDFLib backend, not a rewritten query. These checks establish
+query behavior, not actual federation compliance or deployment evidence.
+
+The historical runner, aggregate ratchet, baseline, and production graph
+have deliberately not been modified in this increment. Correcting the
+runner requires a per-query expectation inventory, a separate explicit
+applicability/evidence check (absence of relevant ABox is not proof of
+compliance), and reconciliation of old and corrected results without
+discarding historical debt. Remote federation remains out of scope for
+the local measurement coordinator; these fixtures do not authorize
+Restricted-tier exports.
