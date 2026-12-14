@@ -1,30 +1,45 @@
 # CQ-CMP-03 — Are all compliance bundles signed and verifiable?
-# ──────────────────────────────────────────────────────────────────────────
-# Workstream 4 invariant: any compliance bundle emitted by the
-# toolkit must carry a non-empty Ed25519 signature and a SHA-256
-# bundle hash stored in the graph.  An unverified bundle is an
-# audit-evidence breach.
-#
-# Pass condition: the result set is empty — no bundle lacks a
-# signature or a sha256 hash.
-#
+# Lexical metadata preflight only; verify manifest bytes and trusted signer
+# outside SPARQL. Zero rows do not establish cryptographic validity.
 # Priority: Critical
 # Validates: Workstream 4 — bundle signing integrity
 # Expected: empty
 # Bound variables: ?bundle ?regId
 
-PREFIX cmp:  <https://ontology.example.com/compliance/>
+PREFIX cmp: <https://ontology.example.com/compliance/>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
 
-SELECT ?bundle ?regId
+SELECT DISTINCT ?bundle ?regId
 WHERE {
-    ?bundle a cmp:EvidenceBundle ;
-            cmp:regulationId ?regId .
-
-    FILTER NOT EXISTS {
-        ?bundle cmp:signature ?sig ;
-                cmp:sha256    ?hash .
-        FILTER (STRLEN(STR(?sig))  > 40)
-        FILTER (STRLEN(STR(?hash)) = 64)
-    }
+    ?bundle a cmp:EvidenceBundle .
+    OPTIONAL { ?bundle cmp:regulationId ?regId }
+    FILTER (
+        NOT EXISTS { ?bundle cmp:regulationId ?id }
+        || NOT EXISTS { ?bundle cmp:signature ?sig }
+        || NOT EXISTS { ?bundle cmp:sha256 ?hash }
+        || EXISTS {
+            ?bundle cmp:regulationId ?badId .
+            FILTER (!isLiteral(?badId) || DATATYPE(?badId) != xsd:string
+                    || !REGEX(STR(?badId), "[^\\s]"))
+        }
+        || EXISTS {
+            ?bundle cmp:signature ?badSig .
+            FILTER (!isLiteral(?badSig) || DATATYPE(?badSig) != xsd:string
+                    || STRLEN(STR(?badSig)) != 86
+                    || !REGEX(STR(?badSig), "^[A-Za-z0-9_-]{85}[AQgw]$"))
+        }
+        || EXISTS {
+            ?bundle cmp:sha256 ?badHash .
+            FILTER (!isLiteral(?badHash) || DATATYPE(?badHash) != xsd:string
+                    || STRLEN(STR(?badHash)) != 64
+                    || !REGEX(STR(?badHash), "^[0-9A-Fa-f]{64}$"))
+        }
+        || EXISTS {
+            VALUES ?property { cmp:regulationId cmp:signature cmp:sha256 }
+            ?bundle ?property ?first, ?second .
+            FILTER (!sameTerm(?first, ?second))
+        }
+    )
 }
+ORDER BY ?bundle ?regId
 LIMIT 20

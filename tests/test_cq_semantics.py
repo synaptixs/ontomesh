@@ -314,3 +314,57 @@ def test_cq_mem05_no_timestamp_evidence():
     graph.add((ex.record, tmf.entity_iri, ex.entity))
     graph.add((ex.record, tmf.derivation_method, Literal("MEASURED")))
     assert list(graph.query(query)) == []
+
+
+@pytest.mark.parametrize("scenario", [
+    "missing-id", "missing-signature", "missing-hash", "blank-id",
+    "short-signature", "padded-signature", "noncanonical-signature",
+    "invalid-hash", "iri-signature", "language-hash", "mixed-signature",
+    "conflicting-hash", "conflicting-id", "iri-id", "valid",
+])
+def test_cq_cmp03_bundle_metadata(scenario):
+    from pathlib import Path
+    from rdflib import Graph, Literal, Namespace, RDF
+
+    query = (Path(__file__).resolve().parent / "sparql" /
+             "CQ-CMP-03-bundles-signed-verifiable.sparql").read_text(encoding="utf-8")
+    cmp = Namespace("https://ontology.example.com/compliance/")
+    ex = Namespace("urn:cq:")
+    graph = Graph()
+    # Canonical 64-byte base64url encoding shape only, not a real signature.
+    sig = Literal("A" * 86)
+    digest = Literal("a" * 64)
+    for bundle in (ex.ok, ex.candidate):
+        graph.add((bundle, RDF.type, cmp.EvidenceBundle))
+        graph.add((bundle, cmp.regulationId, Literal("reg-1")))
+        graph.add((bundle, cmp.signature, sig))
+        graph.add((bundle, cmp.sha256, digest))
+    assert list(graph.query(query)) == []
+    b = ex.candidate
+    changes = {
+        "missing-id": (cmp.regulationId, None),
+        "missing-signature": (cmp.signature, None),
+        "missing-hash": (cmp.sha256, None),
+        "blank-id": (cmp.regulationId, Literal(" \t")),
+        "short-signature": (cmp.signature, Literal("A" * 85)),
+        "padded-signature": (cmp.signature, Literal("A" * 86 + "==")),
+        "noncanonical-signature": (cmp.signature, Literal("A" * 85 + "B")),
+        "invalid-hash": (cmp.sha256, Literal("z" * 64)),
+        "iri-signature": (cmp.signature, ex.sig),
+        "language-hash": (cmp.sha256, Literal("a" * 64, lang="en")),
+        "iri-id": (cmp.regulationId, ex.reg),
+    }
+    if scenario in changes:
+        prop, value = changes[scenario]
+        graph.remove((b, prop, None))
+        if value is not None:
+            graph.add((b, prop, value))
+    elif scenario == "mixed-signature":
+        graph.add((b, cmp.signature, Literal("invalid")))
+    elif scenario == "conflicting-hash":
+        graph.add((b, cmp.sha256, Literal("b" * 64)))
+    elif scenario == "conflicting-id":
+        graph.add((b, cmp.regulationId, Literal("reg-2")))
+    rows = list(graph.query(query))
+    assert {row.bundle for row in rows} == (set() if scenario == "valid" else {b})
+    assert list(graph.query(query)) == rows
