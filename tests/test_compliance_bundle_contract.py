@@ -544,3 +544,85 @@ def test_registered_cli_requires_independent_policy_digest(exported, trusted_pol
         strict.main([str(exported[0]), "--policy", str(policy_path),
                      "--artifact-id", "artifact-1"])
     assert exc.value.code == 2
+
+
+@pytest.mark.parametrize("accepted", [True, False])
+def test_packaged_cli_strict_verification(exported, trusted_policy, monkeypatch,
+                                          capsys, accepted):
+    import sys
+    from ontoforge import cli
+
+    policy_path, policy = trusted_policy
+    policy_path.write_text(json.dumps(policy))
+    digest = hashlib.sha256(policy_path.read_bytes()).hexdigest()
+    if not accepted:
+        digest = "0" * 64
+
+    def no_legacy(*args, **kwargs):
+        pytest.fail("strict consumer must never invoke legacy verification")
+
+    monkeypatch.setattr(bundle, "verify_bundle", no_legacy)
+    monkeypatch.setattr(sys, "argv", [
+        "ontoforge", "verify-compliance", str(exported[0]),
+        "--policy", str(policy_path), "--artifact-id", "artifact-1",
+        "--policy-sha256", digest,
+    ])
+    with pytest.raises(SystemExit) as exc:
+        cli.main()
+    assert exc.value.code == (0 if accepted else 1)
+    assert json.loads(capsys.readouterr().out)["ok"] is accepted
+
+
+def test_packaged_cli_missing_strict_extra_fails_closed(monkeypatch, capsys):
+    import sys
+    from ontoforge import cli
+
+    monkeypatch.setitem(sys.modules, "compliance.strict_bundle", None)
+    monkeypatch.setattr(sys, "argv", ["ontoforge", "verify-compliance"])
+    with pytest.raises(SystemExit) as exc:
+        cli.main()
+    assert exc.value.code == 2
+    assert "strict-compliance" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("args", [[], ["--phase", "comply", "--verify", "legacy.zip"]])
+def test_packaged_cli_preserves_legacy_dispatch(monkeypatch, args):
+    import sys
+    from types import SimpleNamespace
+    from ontoforge import cli
+
+    calls = []
+    monkeypatch.setitem(sys.modules, "toolkit",
+                        SimpleNamespace(main=lambda: calls.append(sys.argv[1:])))
+    monkeypatch.setattr(sys, "argv", ["ontoforge", *args])
+    here = str(Path(cli.__file__).resolve().parent.parent)
+    monkeypatch.setattr(sys, "path", [p for p in sys.path if p != here])
+    cli.main()
+    assert calls == [args]
+    assert here in sys.path
+
+
+def test_packaged_cli_preserves_search_dispatch(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+    from ontoforge import cli
+
+    monkeypatch.setitem(sys.modules, "runtime.reasoning_search.cli",
+                        SimpleNamespace(run=lambda args: 7 if args == ["query"] else 9))
+    monkeypatch.setattr(sys, "argv", ["ontoforge", "search", "query"])
+    with pytest.raises(SystemExit) as exc:
+        cli.main()
+    assert exc.value.code == 7
+
+
+def test_packaged_cli_module_entrypoint(monkeypatch, capsys):
+    import runpy
+    import sys
+
+    monkeypatch.setattr(sys, "argv", ["ontoforge", "verify-compliance", "--help"])
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", message=".*ontoforge.cli.*", category=RuntimeWarning)
+        with pytest.raises(SystemExit) as exc:
+            runpy.run_module("ontoforge.cli", run_name="__main__")
+    assert exc.value.code == 0
+    assert "--policy-sha256" in capsys.readouterr().out

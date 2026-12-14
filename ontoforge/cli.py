@@ -30,6 +30,17 @@ def main() -> None:
         sys.path.insert(0, here)
 
     argv = sys.argv[1:]
+    # A distinct opt-in consumer for independently authenticated evidence.
+    # Never fall back to the historical toolkit verifier on strict failures.
+    if argv and argv[0] == "verify-compliance":
+        try:
+            from compliance.strict_bundle import main as verify_main
+        except ImportError:
+            print("Strict verification unavailable; install ontoforge[strict-compliance].",
+                  file=sys.stderr)
+            raise SystemExit(2)
+        raise SystemExit(verify_main(argv[1:]))
+
     # ``ontoforge search …`` routes to the reasoning-search CLI, leaving
     # toolkit.py's flag surface untouched.
     if argv and argv[0] == "search":
