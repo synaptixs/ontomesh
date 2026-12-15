@@ -273,7 +273,8 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: container-publisher-validation
-          path: release-evidence
+          # Multi-path upload preserves the release-evidence/ prefix.
+          path: .
       - name: Verify archive checksum and approved index identity before login
         env:
           DIGEST: ${{ needs.validate.outputs.digest }}
@@ -283,6 +284,8 @@ jobs:
           test "$(cat release-bundle/index-digest.txt)" = "$DIGEST"
           test "$(cat release-bundle/checkout-sha.txt)" = "$GITHUB_SHA"
           test "sha256:$(sha256sum release-evidence/index.json | cut -d' ' -f1)" = "$DIGEST"
+      - name: Install registry transfer tool
+        run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends skopeo
       - name: Compute authorized tags

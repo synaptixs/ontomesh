@@ -11,7 +11,11 @@ forgot the GHCR login step).
 
 from __future__ import annotations
 
+import hashlib
+import os
 import re
+import subprocess
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -218,6 +222,64 @@ def test_workflow_distinguishes_manifest_and_config_digests(workflow):
     assert ".Metadata.ImageID" not in prepare
     assert "test \"$digest\" = \"$BUILD_DIGEST\"" in prepare
     assert "cmp release-evidence/index.json release-evidence/roundtrip-index.json" in freeze
+
+
+@pytest.mark.parametrize("damage", [None, "archive", "index", "sha", "digest"])
+def test_publisher_artifact_handoff(workflow, tmp_path, damage):
+    """Exercise the actual credential-free publication checksum step.
+
+    Synthetic ZIPs reproduce the verified CI #187 archive layouts: a
+    multi-path upload preserves release-evidence/, but the single-path
+    bundle upload does not preserve release-bundle/. No registry access.
+    """
+    upload = workflow["jobs"]["validate"]["steps"]
+    publish = workflow["jobs"]["build-and-push"]["steps"]
+    evidence_upload = next(s for s in upload if s.get("with", {}).get("name") == "container-publisher-validation")
+    bundle_upload = next(s for s in upload if s.get("with", {}).get("name") == "validated-container-archive")
+    assert set(evidence_upload["with"]["path"].splitlines()) == {"release-evidence/", "publisher-contract.xml"}
+    assert bundle_upload["with"]["path"] == "release-bundle/"
+    archive = b"synthetic archive for checksum-only handoff"
+    index = b'{"schemaVersion":2,"manifests":[]}'
+    digest = "sha256:" + hashlib.sha256(index).hexdigest()
+    sha = "a" * 40
+    bundle = {"candidate.tar": archive,
+              "candidate.sha256": (hashlib.sha256(archive).hexdigest() + "  candidate.tar\n").encode(),
+              "index-digest.txt": (digest + "\n").encode(),
+              "checkout-sha.txt": (sha + "\n").encode()}
+    evidence = {"release-evidence/index.json": index,
+                "release-evidence/amd64.sarif": b"{}",
+                "release-evidence/arm64.sarif": b"{}",
+                "publisher-contract.xml": b"<testsuites/>"}
+    if damage == "archive":
+        bundle["candidate.tar"] += b"tampered"
+    elif damage == "index":
+        evidence["release-evidence/index.json"] += b"tampered"
+    elif damage == "sha":
+        bundle["checkout-sha.txt"] = b"wrong\n"
+    elif damage == "digest":
+        bundle["index-digest.txt"] = b"sha256:wrong\n"
+    downloads = [s for s in publish if "download-artifact" in s.get("uses", "")]
+    assert len(downloads) == 2
+    for download in downloads:
+        name = download["with"]["name"]
+        members = bundle if name == "validated-container-archive" else evidence
+        assert name in {"validated-container-archive", "container-publisher-validation"}
+        zip_path = tmp_path / (name + ".zip")
+        with zipfile.ZipFile(zip_path, "w") as z:
+            for path, content in members.items():
+                z.writestr(path, content)
+        with zipfile.ZipFile(zip_path) as z:
+            z.extractall(tmp_path / download["with"]["path"])
+    verify = next(s for s in publish if s.get("name", "").startswith("Verify archive checksum"))
+    assert all(publish.index(s) < publish.index(verify) for s in downloads)
+    assert all(publish.index(verify) < publish.index(s) for s in publish if "login-action" in s.get("uses", ""))
+    result = subprocess.run(["bash", "-c", verify["run"]], cwd=tmp_path,
+                            env={**os.environ, "DIGEST": digest, "GITHUB_SHA": sha},
+                            capture_output=True, text=True, check=False)
+    assert (result.returncode == 0) is (damage is None), result.stderr
+    for step in publish:
+        if "upload-sarif" in step.get("uses", ""):
+            assert (tmp_path / step["with"]["sarif_file"]).is_file()
 
 
 # ── README quickstart ─────────────────────────────────────────────────
