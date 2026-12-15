@@ -18,7 +18,8 @@ RUN python -m pip install --upgrade pip==26.3.1 setuptools==84.2.1 wheel \
  && test -n "$wheel" \
  && python -m pip install --only-binary=:all: "$wheel[wizard,strict-compliance]" \
  && python -m pip check \
- && python -m pip uninstall -y setuptools pip
+ && python -m pip uninstall -y setuptools pip \
+ && rm -rf /app/ontoforge.egg-info /app/build
 
 FROM patched-base AS runtime
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 \

@@ -10,6 +10,7 @@ import ssl
 import subprocess
 import tempfile
 import time
+import tomllib
 import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
@@ -22,7 +23,13 @@ from compliance import bundle
 assert os.getuid() == os.getgid() == 10001
 assert importlib.util.find_spec("pip") is None
 assert importlib.util.find_spec("setuptools") is None
-assert metadata.version("ontoforge") == "3.11.0"
+expected_version = tomllib.loads(Path("/app/pyproject.toml").read_text())["project"]["version"]
+assert metadata.version("ontoforge") == expected_version
+# Source checkout must not shadow the installed wheel's metadata.
+assert len([d for d in metadata.distributions()
+            if d.metadata["Name"].lower() == "ontoforge"]) == 1
+assert not any(d.metadata["Name"].lower() == "ontoforge"
+               for d in metadata.distributions(path=["/app"]))
 assert cryptography.__version__
 assert ssl.create_default_context().cert_store_stats()["x509_ca"] > 0
 with sqlite3.connect("/data/m1-smoke.sqlite") as db:

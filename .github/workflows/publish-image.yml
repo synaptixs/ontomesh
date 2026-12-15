@@ -1,89 +1,280 @@
-# Build the Ontomesh wizard image and push it to the project's
-# GitHub Container Registry (GHCR).  Internal-only: the repo is
-# private, so the resulting image is also private.  Team-members
-# pull with a personal access token that has the `read:packages`
-# scope.
-#
-# Triggers
-#   • git tag v3.6.0-dev → publishes ontomesh:3.6.0-dev + ontomesh:latest
-#   • manual run (Actions tab → Run workflow) → publishes ontomesh:<branch>
-#
-# Multi-arch
-#   amd64 (Intel/AMD servers + Windows / Linux laptops)
-#   arm64 (Apple Silicon, Raspberry Pi, AWS Graviton)
-#   so any teammate's docker pull "just works."
-#
-# What testers do (one-time setup):
-#   1. Create a GitHub Personal Access Token with scope `read:packages`:
-#        https://github.com/settings/tokens/new?scopes=read:packages
-#   2. Log Docker into ghcr.io:
-#        echo $TOKEN | docker login ghcr.io -u $YOUR_GH_USER --password-stdin
-#   3. Run:
-#        docker run --rm -p 5051:5051 ghcr.io/synaptixs/ontomesh:latest
-
+# Validate a single immutable multiarch image index before any public push.
+# PRs exercise the same build, smoke, scan and archive transfer without credentials.
 name: Publish container image
-
 on:
+  pull_request:
+    branches: [develop, main]
+    paths:
+      - 'Dockerfile'
+      - '.dockerignore'
+      - 'pyproject.toml'
+      - 'scripts/m1_container_smoke.py'
+      - '.github/workflows/publish-image.yml'
   push:
-    tags:
-      - "v*.*.*"        # publishes :3.6.0-dev style tags + :latest
-  workflow_dispatch:    # manual button on the Actions tab; publishes :<branch>
+    tags: ["v*.*.*"]
+  workflow_dispatch:
     inputs:
       tag:
-        description: "Image tag to publish (e.g. 'preview-2026-06-04'). Leave blank to use branch name."
+        description: "Preview image tag (main/develop only; no release tag or latest)"
         required: false
         type: string
 
+permissions:
+  contents: read
+concurrency:
+  group: container-${{ github.event_name == 'pull_request' && github.ref || 'publication' }}
+  cancel-in-progress: false
+
 env:
-  REGISTRY:    ghcr.io
-  IMAGE_NAME:  ${{ github.repository_owner }}/ontomesh
-  # ── Docker Hub mirror (P5.5) ─────────────────────────────────────
-  # When the DOCKERHUB_USERNAME secret is present we additionally
-  # publish to Docker Hub so the image is discoverable in Docker
-  # Desktop search.  Skipped automatically when the secret is unset
-  # (so forks and ephemeral clones don't error out).
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository_owner }}/ontomesh
   DOCKERHUB_REPO: synaptixs/ontomesh
 
 jobs:
-  build-and-push:
+  validate:
+    name: Build and validate immutable multiarch archive
     runs-on: ubuntu-latest
-
-    # GITHUB_TOKEN needs:
-    # - packages:write to push to ghcr.io
-    # - contents:read to checkout the repo
-    # - id-token:write (P3.6) to mint the keyless OIDC token cosign
-    #   uses for image signing
-    # - security-events:write (P3.6) so Trivy results upload to the
-    #   repo's "Security" tab as a SARIF report
+    timeout-minutes: 45
     permissions:
-      contents:         read
-      packages:         write
-      id-token:         write
-      security-events:  write
-
+      contents: read
+    outputs:
+      digest: ${{ steps.prepare.outputs.digest }}
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Check release source and version
+        env:
+          EVENT: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT" != pull_request ]]; then
+            if [[ "$REF_TYPE" == tag ]]; then
+              expected=$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml","rb"))["project"]["version"])')
+              test "$REF_NAME" = "v$expected"
+              git merge-base --is-ancestor HEAD origin/develop || git merge-base --is-ancestor HEAD origin/main
+            else
+              [[ "$REF_NAME" == main || "$REF_NAME" == develop ]]
+            fi
+          fi
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+        with:
+          driver-opts: network=host
+          buildkitd-config-inline: |
+            [registry."127.0.0.1:5000"]
+              http = true
+              insecure = true
+      - name: Install OCI transfer tooling and start isolated registry
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends skopeo
+          skopeo --version
+          docker run -d --name m1-local-registry -p 127.0.0.1:5000:5000 registry:2
+          for attempt in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:5000/v2/; then exit 0; fi
+            sleep 2
+          done
+          exit 1
+      - name: Build once into runner-local registry and resolve exact platform manifests
+        id: prepare
+        run: |
+          set -euo pipefail
+          mkdir -p release-evidence release-bundle
+          git rev-parse HEAD > release-evidence/checkout-sha.txt
+          printf '%s\n' "$GITHUB_RUN_ID" > release-evidence/run-id.txt
+          context=$(mktemp -d "$RUNNER_TEMP/ontomesh-release.XXXXXX")
+          git archive HEAD | tar -x -C "$context"
+          source=127.0.0.1:5000/ontomesh
+          docker buildx build --pull --platform linux/amd64,linux/arm64 \
+            --output "type=image,name=$source:candidate,push=true,oci-mediatypes=true" \
+            --provenance=mode=max --sbom=true \
+            --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --label "org.opencontainers.image.licenses=Apache-2.0" \
+            --metadata-file release-evidence/build-metadata.json "$context"
+          digest=$(jq -er '."containerimage.digest"' release-evidence/build-metadata.json)
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          skopeo inspect --tls-verify=false --raw "docker://$source@$digest" > release-evidence/index.json
+          test "sha256:$(sha256sum release-evidence/index.json | cut -d' ' -f1)" = "$digest"
+          printf '%s\n' "$digest" > release-evidence/index-digest.txt
+          jq -e '[.manifests[] | select(.platform.os=="linux") | .platform.architecture] | sort == ["amd64","arm64"]' release-evidence/index.json
+          for arch in amd64 arm64; do
+            child=$(jq -er --arg arch "$arch" '.manifests[] | select(.platform.os=="linux" and .platform.architecture==$arch) | .digest' release-evidence/index.json)
+            [[ "$child" =~ ^sha256:[0-9a-f]{64}$ ]]
+            printf '%s\n' "$child" > "release-evidence/$arch-digest.txt"
+            skopeo inspect --tls-verify=false --raw "docker://$source@$child" > "release-evidence/$arch-manifest.json"
+            test "sha256:$(sha256sum "release-evidence/$arch-manifest.json" | cut -d' ' -f1)" = "$child"
+            att=$(jq -er --arg child "$child" '.manifests[] | select(.annotations["vnd.docker.reference.type"]=="attestation-manifest" and .annotations["vnd.docker.reference.digest"]==$child) | .digest' release-evidence/index.json)
+            [[ "$att" =~ ^sha256:[0-9a-f]{64}$ ]]
+            skopeo inspect --tls-verify=false --raw "docker://$source@$att" > "release-evidence/$arch-attestation.json"
+            test "sha256:$(sha256sum "release-evidence/$arch-attestation.json" | cut -d' ' -f1)" = "$att"
+            jq -e 'any(.layers[]; .annotations["in-toto.io/predicate-type"]=="https://spdx.dev/Document") and any(.layers[]; (.annotations["in-toto.io/predicate-type"] // "") | startswith("https://slsa.dev/provenance/"))' "release-evidence/$arch-attestation.json"
+            docker pull --platform "linux/$arch" "$source@$child"
+            docker tag "$source@$child" "ontomesh-validated:$arch"
+            config=$(jq -er '.config.digest' "release-evidence/$arch-manifest.json")
+            test "$(docker image inspect --format '{{.Id}}' "ontomesh-validated:$arch")" = "$config"
+            test "$(docker image inspect --format '{{.Architecture}}' "ontomesh-validated:$arch")" = "$arch"
+          done
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+      - name: Exercise both exact images (legacy and strict verification)
+        run: |
+          set -euo pipefail
+          docker compose -f compose.yml config > /dev/null
+          for arch in amd64 arm64; do
+            img="ontomesh-validated:$arch"
+            docker volume create "m1-publisher-$arch"
+            docker run -d --platform "linux/$arch" --network none --name "m1-publisher-$arch" -v "m1-publisher-$arch:/data" "$img"
+            trap 'docker logs "m1-publisher-$arch" > "release-evidence/$arch-container.log" 2>&1 || true; docker rm -f "m1-publisher-$arch" >/dev/null 2>&1 || true' EXIT
+            ready=false
+            for attempt in $(seq 1 90); do
+              if docker exec "m1-publisher-$arch" curl -fsS http://127.0.0.1:5051/live > "release-evidence/$arch-live.json"; then
+                python3 -c 'import json,sys,tomllib; d=json.load(open(sys.argv[1])); assert d["status"]=="alive" and d["version"]==tomllib.load(open("pyproject.toml","rb"))["project"]["version"]' "release-evidence/$arch-live.json"
+                ready=true
+                break
+              fi
+              sleep 2
+            done
+            test "$ready" = true
+            docker run --rm -i --platform "linux/$arch" --network none -v "m1-publisher-$arch:/data" --entrypoint python "$img" - < scripts/m1_container_smoke.py | tee "release-evidence/$arch-strict-smoke.txt"
+            docker run --rm --platform "linux/$arch" --network none -v "m1-publisher-$arch:/data" --entrypoint python "$img" -c 'import sqlite3; assert sqlite3.connect("/data/m1-smoke.sqlite").execute("SELECT value FROM probe").fetchone()==(42,)'
+            docker logs "m1-publisher-$arch" > "release-evidence/$arch-container.log" 2>&1
+            docker rm -f "m1-publisher-$arch"
+            docker volume rm "m1-publisher-$arch"
+            trap - EXIT
+          done
+      - name: Blocking scan of validated AMD64 image
+        if: steps.prepare.outcome == 'success' && !cancelled()
+        uses: aquasecurity/trivy-action@v0.36.0
+        env:
+          TRIVY_IMAGE_SRC: docker
+        with:
+          image-ref: ontomesh-validated:amd64
+          format: json
+          output: release-evidence/amd64-trivy.json
+          severity: CRITICAL,HIGH
+          exit-code: "1"
+          ignore-unfixed: false
+          vuln-type: os,library
+      - name: Blocking scan of validated ARM64 image
+        if: steps.prepare.outcome == 'success' && !cancelled()
+        uses: aquasecurity/trivy-action@v0.36.0
+        env:
+          TRIVY_IMAGE_SRC: docker
+        with:
+          image-ref: ontomesh-validated:arm64
+          format: json
+          output: release-evidence/arm64-trivy.json
+          severity: CRITICAL,HIGH
+          exit-code: "1"
+          ignore-unfixed: false
+          vuln-type: os,library
+      - name: Freeze the scanned index and rehearse digest-preserving transfer
+        env:
+          DIGEST: ${{ steps.prepare.outputs.digest }}
+        run: |
+          set -euo pipefail
+          for arch in amd64 arm64; do
+            # Require actual OS and Python inventories; absent scan evidence is not green.
+            jq -e '.Metadata.OS.Family == "alpine" and any(.Results[]; .Class=="os-pkgs") and any(.Results[]; .Class=="lang-pkgs") and ([.Results[] | .Vulnerabilities[]? | select(.Severity=="HIGH" or .Severity=="CRITICAL")] | length == 0)' "release-evidence/$arch-trivy.json"
+            config=$(jq -er '.config.digest' "release-evidence/$arch-manifest.json")
+            test "$(jq -er '.Metadata.ImageID' "release-evidence/$arch-trivy.json")" = "$config"
+            trivy convert --format sarif --output "release-evidence/$arch.sarif" "release-evidence/$arch-trivy.json"
+          done
+          skopeo copy --all --preserve-digests --src-tls-verify=false \
+            "docker://127.0.0.1:5000/ontomesh@$DIGEST" "oci-archive:release-bundle/candidate.tar:validated"
+          skopeo copy --all --preserve-digests --dest-tls-verify=false \
+            "oci-archive:release-bundle/candidate.tar:validated" docker://127.0.0.1:5000/roundtrip:verified
+          skopeo inspect --tls-verify=false --raw docker://127.0.0.1:5000/roundtrip:verified > release-evidence/roundtrip-index.json
+          cmp release-evidence/index.json release-evidence/roundtrip-index.json
+          for arch in amd64 arm64; do
+            child=$(cat "release-evidence/$arch-digest.txt")
+            skopeo inspect --tls-verify=false --raw "docker://127.0.0.1:5000/roundtrip@$child" > "release-evidence/$arch-roundtrip.json"
+            cmp "release-evidence/$arch-manifest.json" "release-evidence/$arch-roundtrip.json"
+          done
+          cp release-evidence/index-digest.txt release-evidence/checkout-sha.txt release-bundle/
+          (cd release-bundle && sha256sum candidate.tar > candidate.sha256)
+      - name: Upload validation evidence even on failure
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: container-publisher-validation
+          path: release-evidence/
+          if-no-files-found: error
+      - name: Upload immutable archive only on successful validation
+        uses: actions/upload-artifact@v4
+        with:
+          name: validated-container-archive
+          path: release-bundle/
+          if-no-files-found: error
+          retention-days: 7
 
-      - name: Set up QEMU (for cross-arch builds)
-        uses: docker/setup-qemu-action@v3
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
+  build-and-push:
+    name: Publish validated container archive
+    needs: validate
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      security-events: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: validated-container-archive
+          path: release-bundle
+      - uses: actions/download-artifact@v4
+        with:
+          name: container-publisher-validation
+          path: release-evidence
+      - name: Verify archive checksum and approved index identity before login
+        env:
+          DIGEST: ${{ needs.validate.outputs.digest }}
+        run: |
+          set -euo pipefail
+          (cd release-bundle && sha256sum -c candidate.sha256)
+          test "$(cat release-bundle/index-digest.txt)" = "$DIGEST"
+          test "$(cat release-bundle/checkout-sha.txt)" = "$GITHUB_SHA"
+          test "sha256:$(sha256sum release-evidence/index.json | cut -d' ' -f1)" = "$DIGEST"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends skopeo
+      - name: Compute authorized tags
+        id: tags
+        env:
+          REQUESTED: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          HAS_DOCKERHUB: ${{ secrets.DOCKERHUB_USERNAME != '' }}
+        run: |
+          set -euo pipefail
+          if [[ "$REF_TYPE" == tag ]]; then
+            ver="${REF_NAME#v}"
+            tags=("$REGISTRY/$IMAGE_NAME:$ver" "$REGISTRY/$IMAGE_NAME:latest")
+            if [[ "$HAS_DOCKERHUB" == true ]]; then
+              tags+=("docker.io/$DOCKERHUB_REPO:$ver" "docker.io/$DOCKERHUB_REPO:latest")
+            fi
+          else
+            safe="${REQUESTED:-$REF_NAME}"
+            [[ "$safe" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]]
+            [[ "$safe" != latest && ! "$safe" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+ ]]
+            tags=("$REGISTRY/$IMAGE_NAME:$safe")
+            if [[ "$HAS_DOCKERHUB" == true ]]; then tags+=("docker.io/$DOCKERHUB_REPO:$safe"); fi
+          fi
+          { echo 'tags<<EOF'; printf '%s\n' "${tags[@]}"; echo EOF; } >> "$GITHUB_OUTPUT"
       - name: Log in to GHCR
         uses: docker/login-action@v3
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-
-      # ── Docker Hub login (P5.5) ──────────────────────────────────
-      # Only runs when DOCKERHUB_USERNAME + DOCKERHUB_TOKEN secrets
-      # are configured.  The remaining Docker-Hub steps below all
-      # guard on the same condition.
       - name: Log in to Docker Hub
-        if: ${{ env.DOCKERHUB_USERNAME != '' }}
+        if: env.DOCKERHUB_USERNAME != ''
         env:
           DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
         uses: docker/login-action@v3
@@ -91,152 +282,52 @@ jobs:
           registry: docker.io
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
-
-      # Compute image tags:
-      #   • For a tag push (refs/tags/v3.6.0-dev) → "3.6.0-dev" + "latest"
-      #   • For a manual run → input.tag if given, else the branch name
-      # When Docker Hub is configured the same tags are mirrored to
-      # docker.io/$DOCKERHUB_REPO so consumers can `docker pull` from
-      # either registry interchangeably.
-      - name: Compute tags
-        id: tags
+      - name: Copy the scanned index and all attestations without rebuilding
         env:
-          HAS_DOCKERHUB: ${{ secrets.DOCKERHUB_USERNAME != '' }}
-        run: |
-          set -eu
-          tags=()
-          if [ "${{ github.event_name }}" = "push" ] && [ "${{ github.ref_type }}" = "tag" ]; then
-            # Strip the leading 'v' so v3.6.0-dev becomes 3.6.0-dev.
-            ref="${{ github.ref_name }}"
-            ver="${ref#v}"
-            tags+=("${REGISTRY}/${IMAGE_NAME}:${ver}")
-            tags+=("${REGISTRY}/${IMAGE_NAME}:latest")
-            if [ "$HAS_DOCKERHUB" = "true" ]; then
-              tags+=("docker.io/${DOCKERHUB_REPO}:${ver}")
-              tags+=("docker.io/${DOCKERHUB_REPO}:latest")
-            fi
-          else
-            requested="${{ inputs.tag }}"
-            if [ -z "$requested" ]; then
-              requested="${{ github.ref_name }}"
-            fi
-            # Normalise: replace anything that's not [A-Za-z0-9._-] with '-'.
-            safe=$(printf '%s' "$requested" | tr -c 'A-Za-z0-9._-' '-')
-            tags+=("${REGISTRY}/${IMAGE_NAME}:${safe}")
-            if [ "$HAS_DOCKERHUB" = "true" ]; then
-              tags+=("docker.io/${DOCKERHUB_REPO}:${safe}")
-            fi
-          fi
-          # Emit as a multi-line output for buildx.
-          {
-            echo "tags<<EOF"
-            for t in "${tags[@]}"; do echo "$t"; done
-            echo "EOF"
-          } >> "$GITHUB_OUTPUT"
-          echo "Will publish:"
-          printf "  %s\n" "${tags[@]}"
-
-      - name: Build and push (with provenance + SBOM)
-        id: build
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          file: ./Dockerfile
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: ${{ steps.tags.outputs.tags }}
-          # Layer cache between runs.
-          cache-from: type=gha
-          cache-to:   type=gha,mode=max
-          # P3.6 — supply-chain attestations.
-          # provenance=mode=max → SLSA provenance attestation
-          #   covering the entire build (sources, build env,
-          #   materials, invocation params).
-          # sbom=true            → SPDX SBOM attached to the image.
-          # Both are stored as separate OCI artefacts that
-          # `docker buildx imagetools inspect …` shows.
-          provenance: mode=max
-          sbom: true
-          labels: |
-            org.opencontainers.image.source=https://github.com/${{ github.repository }}
-            org.opencontainers.image.description=Ontomesh — the semantic system of record for your enterprise
-            org.opencontainers.image.licenses=Apache-2.0
-            org.opencontainers.image.revision=${{ github.sha }}
-            org.opencontainers.image.created=${{ github.event.head_commit.timestamp }}
-
-      # ── P3.6 — Vulnerability scan (Trivy) ──────────────────
-      # Scan the published image and fail the job on HIGH or
-      # CRITICAL CVEs.  Results upload to GitHub's Security tab
-      # as a SARIF report so triage history is preserved.
-      - name: Trivy vulnerability scan
-        uses: aquasecurity/trivy-action@v0.36.0
-        with:
-          image-ref:        ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest
-          format:           sarif
-          output:           trivy-results.sarif
-          severity:         CRITICAL,HIGH
-          # Scan-and-report (not scan-and-fail) — findings land in the
-          # repo's Security tab via the SARIF upload below for async
-          # triage.  Failing the workflow on every new upstream CVE
-          # would block image publishes; we'd rather have an image
-          # shipped (signed + SBOM'd) with a tracked finding list.
-          exit-code:        "0"
-          ignore-unfixed:   true
-          vuln-type:        "os,library"
-
-      - name: Upload Trivy report to the Security tab
-        if: always()
-        uses: github/codeql-action/upload-sarif@v3
-        with:
-          sarif_file: trivy-results.sarif
-        continue-on-error: true
-
-      # ── P3.6 — Sign every pushed tag (cosign, keyless OIDC) ───
-      # Uses the GitHub Actions OIDC identity, so no long-lived
-      # signing key has to live in repo secrets.  The signature
-      # lands in ghcr.io as `<digest>.sig` and verifies against
-      # the workflow's identity.
-      - name: Install cosign
-        uses: sigstore/cosign-installer@v3.7.0
-
-      - name: Sign image
-        env:
-          DIGEST: ${{ steps.build.outputs.digest }}
-          TAGS:   ${{ steps.tags.outputs.tags }}
+          DIGEST: ${{ needs.validate.outputs.digest }}
+          TAGS: ${{ steps.tags.outputs.tags }}
         run: |
           set -euo pipefail
           while IFS= read -r tag; do
-            echo "Signing ${tag}@${DIGEST}"
-            cosign sign --yes "${tag}@${DIGEST}"
-          done <<< "${TAGS}"
-
-      - name: Summary
-        if: always()
+            test -n "$tag"
+            skopeo copy --all --preserve-digests --dest-authfile "$HOME/.docker/config.json" \
+              "oci-archive:release-bundle/candidate.tar:validated" "docker://$tag"
+            skopeo inspect --authfile "$HOME/.docker/config.json" --raw "docker://$tag" > remote-index.json
+            cmp release-evidence/index.json remote-index.json
+            test "sha256:$(sha256sum remote-index.json | cut -d' ' -f1)" = "$DIGEST"
+            printf '%s %s\n' "$tag" "$DIGEST" >> published-images.txt
+          done <<< "$TAGS"
+      - name: Upload AMD64 SARIF to Security tab
+        uses: github/codeql-action/upload-sarif@v3
+        continue-on-error: true
+        with:
+          sarif_file: release-evidence/amd64.sarif
+          category: container-amd64
+      - name: Upload ARM64 SARIF to Security tab
+        uses: github/codeql-action/upload-sarif@v3
+        continue-on-error: true
+        with:
+          sarif_file: release-evidence/arm64.sarif
+          category: container-arm64
+      - name: Install cosign
+        uses: sigstore/cosign-installer@v3.7.0
+      - name: Sign every published image by verified index digest
+        env:
+          DIGEST: ${{ needs.validate.outputs.digest }}
+          TAGS: ${{ steps.tags.outputs.tags }}
         run: |
-          {
-            echo "### Published images"
-            echo ""
-            echo "\`\`\`"
-            echo "${{ steps.tags.outputs.tags }}"
-            echo "\`\`\`"
-            echo ""
-            echo "**Digest:** \`${{ steps.build.outputs.digest }}\`"
-            echo ""
-            echo "**Signed** with the workflow's keyless OIDC identity."
-            echo "**SBOM** + **SLSA provenance** attached as OCI artefacts."
-            echo "**Vulnerability scan:** see the Security tab."
-            echo ""
-            echo "Verify the signature locally with:"
-            echo ""
-            echo "\`\`\`bash"
-            echo "cosign verify ${REGISTRY}/${IMAGE_NAME}:latest \\"
-            echo "  --certificate-identity-regexp=^https://github.com/${{ github.repository }} \\"
-            echo "  --certificate-oidc-issuer=https://token.actions.githubusercontent.com"
-            echo "\`\`\`"
-            echo ""
-            echo "Inspect the SBOM with:"
-            echo ""
-            echo "\`\`\`bash"
-            echo "docker buildx imagetools inspect ${REGISTRY}/${IMAGE_NAME}:latest --format '{{ json .SBOM }}'"
-            echo "\`\`\`"
-          } >> "$GITHUB_STEP_SUMMARY"
+          set -euo pipefail
+          while IFS= read -r tag; do
+            cosign sign --yes "${tag}@${DIGEST}"
+          done <<< "$TAGS"
+      - name: Record published digest evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: container-publication-evidence
+          path: published-images.txt
+          if-no-files-found: warn
+      - name: Summary
+        if: success()
+        run: |
+          { echo '### Published and signed validated images'; cat published-images.txt; } >> "$GITHUB_STEP_SUMMARY"

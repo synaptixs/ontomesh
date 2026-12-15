@@ -167,3 +167,38 @@ def test_console_scripts_match_dockerfile_entrypoint():
     # followed by '=' allowing any spaces in between.
     assert re.search(r"\bontoforge-wizard\s*=\s*\"", py), \
         "ontoforge-wizard not declared in [project.scripts]"
+
+def test_runtime_does_not_copy_generated_distribution_metadata():
+    text = DOCKERFILE.read_text()
+    assert "rm -rf /app/ontoforge.egg-info /app/build" in text
+    assert text.index("rm -rf /app/ontoforge.egg-info /app/build") < text.index("FROM patched-base AS runtime")
+    smoke = (ROOT / "scripts/m1_container_smoke.py").read_text()
+    assert 'metadata.distributions(path=["/app"])' in smoke
+
+
+def test_publisher_requires_both_blocking_scans_and_no_rebuild():
+    import yaml
+    wf = yaml.safe_load((ROOT / ".github/workflows/publish-image.yml").read_text())
+    validate = wf["jobs"]["validate"]
+    publish = wf["jobs"]["build-and-push"]
+    assert validate["permissions"] == {"contents": "read"}
+    assert publish["needs"] == "validate"
+    assert publish["if"] == "github.event_name != 'pull_request'"
+    steps = validate["steps"]
+    scans = [step for step in steps if step.get("uses", "").startswith("aquasecurity/trivy-action@")]
+    assert {step["with"]["image-ref"] for step in scans} == {
+        "ontomesh-validated:amd64", "ontomesh-validated:arm64"
+    }
+    for step in scans:
+        assert step["with"]["exit-code"] == "1"
+        assert step["with"]["ignore-unfixed"] is False
+        assert step["with"]["severity"] == "CRITICAL,HIGH"
+        assert not step.get("continue-on-error")
+    freeze = next(i for i, step in enumerate(steps) if step.get("name", "").startswith("Freeze the scanned"))
+    assert all(steps.index(step) < freeze for step in scans)
+    assert "--all --preserve-digests" in steps[freeze]["run"]
+    assert "cmp release-evidence/index.json" in steps[freeze]["run"]
+    copy = next(step for step in publish["steps"] if step.get("name", "").startswith("Copy the scanned index"))
+    assert "--all --preserve-digests" in copy["run"]
+    assert "cmp release-evidence/index.json" in copy["run"]
+    assert not any("build-push-action" in step.get("uses", "") for step in publish["steps"])
