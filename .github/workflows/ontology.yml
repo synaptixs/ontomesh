@@ -22,6 +22,16 @@ on:
       - ".github/workflows/publish-image.yml"
       - "tests/sparql/**.sparql"
       - ".github/workflows/ontology.yml"
+      - "tests/test_sosa_ssn_preflight.py"
+      - "tests/test_sosa_profiles.py"
+      - "tests/test_cq_semantics.py"
+      - "compliance/strict_bundle.py"
+      - "ontoforge/cli.py"
+      - "tests/test_postgres_backend.py"
+      - "tests/test_events_bus_redis.py"
+      - "wizard/ontologies_store.py"
+      - "tests/fixtures/sosa2023/**"
+      - "scripts/validate_sosa_vocabulary.py"
   push:
     branches:
       - main
@@ -51,6 +61,9 @@ jobs:
       - name: Install the package
         run: pip install -e .
 
+      - name: Run SOSA/SSN alignment preflight
+        run: python -m unittest discover -s tests -p test_sosa_ssn_preflight.py -v
+
       # One invocation, not an enumerated list. The generate job previously
       # ran a hand-listed subset of phases while the baseline was recorded
       # from `--phase all`, so CI measured a smaller corpus than the baseline
@@ -66,6 +79,81 @@ jobs:
           name: ontology-artifacts
           path: ${{ env.OUT_PATH }}/
           retention-days: 7
+
+  # Strict application-profile tests, independent of the historical CQ ratchet.
+  sosa-profile:
+    name: SOSA profile (Python ${{ matrix.python }})
+    runs-on: ubuntu-latest
+    needs: generate
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.10", "3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install test dependencies
+        run: pip install -e '.[test]'
+      - uses: actions/download-artifact@v4
+        with:
+          name: ontology-artifacts
+          path: generated-baseline
+      - name: Require generated baseline
+        run: test -s generated-baseline/ontology/alignment.ttl
+      - name: Run strict profile tests and coverage
+        env:
+          ONTOMESH_SOSA_BASELINE: generated-baseline/ontology
+          ONTOMESH_SOSA_FIXTURE_OUT: sosa-evidence/synthetic
+        run: |
+          mkdir -p sosa-evidence
+          python -m pytest -q tests/test_sosa_ssn_preflight.py tests/test_sosa_profiles.py tests/test_cq_semantics.py --strict-markers --junitxml=sosa-evidence/junit.xml --cov=src.sosa_profile --cov=src.sosa_projection --cov=src.sosa_drift_adapter --cov=src.sosa_drift_store --cov=src.cq_semantics --cov-branch --cov-report=term-missing --cov-report=json:sosa-evidence/coverage.json
+      - name: Enforce coverage and reject skipped tests
+        run: |
+          python - <<'PY'
+          import json
+          import xml.etree.ElementTree as ET
+          t = json.load(open("sosa-evidence/coverage.json"))["totals"]
+          line = 100*t["covered_lines"]/t["num_statements"]
+          branch = 100*t["covered_branches"]/t["num_branches"]
+          print(f"line={line:.2f}% branch={branch:.2f}%")
+          if line < 95 or branch < 90:
+              raise SystemExit("SOSA coverage below mandatory threshold")
+          files = json.load(open("sosa-evidence/coverage.json"))["files"]
+          for module in ("sosa_drift_adapter.py", "sosa_drift_store.py", "cq_semantics.py"):
+              matches = [d["summary"] for path, d in files.items() if path.endswith(module)]
+              if len(matches) != 1:
+                  raise SystemExit(f"Missing or ambiguous coverage: {module}")
+              s = matches[0]
+              if 100*s["covered_lines"]/s["num_statements"] < 95 or 100*s["covered_branches"]/s["num_branches"] < 90:
+                  raise SystemExit(f"{module} coverage below mandatory threshold")
+          cases = ET.parse("sosa-evidence/junit.xml").findall(".//testcase")
+          if not cases or any(c.find("skipped") is not None for c in cases):
+              raise SystemExit("missing or skipped mandatory test")
+          PY
+      - name: Inventory tracked vocabulary references
+        run: |
+          git grep -l -i -E 'sosa:|ssn:|www\.w3\.org/ns/(sosa|ssn)/|SOSA_NS|SSN_NS' > sosa-evidence/vocabulary-files.txt
+          git rev-parse HEAD > sosa-evidence/checkout-sha.txt
+      - name: Export isolated modern profile
+        run: python -m src.sosa_profile --source generated-baseline/ontology --out sosa-evidence/modern
+      - name: Verify locked upstream vocabulary and offline OWL-RL closure
+        run: |
+          python scripts/validate_sosa_vocabulary.py \
+            --lock tests/fixtures/sosa2023/vocabulary-lock.json \
+            --fixture sosa-evidence/synthetic/synthetic-system.ttl \
+            --discovery sosa-evidence/modern/discovery-sosa2023.ttl \
+            --report sosa-evidence/vocabulary-validation.json --download
+      - name: Upload strict test evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sosa-profile-${{ matrix.python }}
+          path: sosa-evidence/
+          if-no-files-found: error
 
   strict-compliance:
     name: Strict compliance (Python ${{ matrix.python }})
@@ -354,7 +442,7 @@ jobs:
           )
           PY
           python -m pytest -q tests/test_postgres_backend.py tests/test_events_bus_redis.py \
-            --strict-markers --junitxml=service-evidence/junit.xml
+            --strict-markers --junitxml=service-evidence/junit.xml --cov=src.sosa_drift_postgres --cov-branch --cov-report=term-missing --cov-report=json:service-evidence/coverage.json
       - name: Reject skipped, missing or nonpassing service tests
         if: always()
         run: |
@@ -367,17 +455,27 @@ jobs:
           pg = [c for c in cases if c.get("classname", "").endswith("test_postgres_backend")]
           live_pg = [c for c in pg if "[postgres]" in c.get("name", "")]
           redis = [c for c in cases if c.get("classname", "").endswith("test_events_bus_redis")]
+          drift = [c for c in pg if c.get("name", "").startswith("test_sosa_drift_postgres_")]
           nonpassing = [
               c.get("classname", "") + "::" + c.get("name", "")
               for c in cases
               if any(c.find(tag) is not None for tag in ("skipped", "failure", "error"))
           ]
           report = dict(total=len(cases), postgres_suite=len(pg), live_postgres=len(live_pg),
-                        redis_suite=len(redis), nonpassing=nonpassing)
+                        redis_suite=len(redis), drift_postgres=len(drift), nonpassing=nonpassing)
           (root / "summary.json").write_text(json.dumps(report, indent=2, sort_keys=True))
           print(json.dumps(report, indent=2))
-          if not live_pg or not redis or nonpassing:
+          if not live_pg or not redis or len(drift) < 7 or nonpassing:
               raise SystemExit("Live service tests missing, skipped or nonpassing")
+          coverage = json.loads((root / "coverage.json").read_text())["files"]
+          matches = [v["summary"] for k, v in coverage.items() if k.endswith("sosa_drift_postgres.py")]
+          if len(matches) != 1:
+              raise SystemExit("Missing PostgreSQL drift storage coverage")
+          m = matches[0]
+          if (not m["num_statements"] or not m["num_branches"]
+                  or m["covered_lines"] / m["num_statements"] < 0.95
+                  or m["covered_branches"] / m["num_branches"] < 0.90):
+              raise SystemExit("PostgreSQL drift storage coverage below mandatory threshold")
           PY
       - name: Upload service test evidence
         if: always()
@@ -609,6 +707,28 @@ jobs:
               exit 1
             fi
           fi
+
+      - name: Diagnose CQ semantics and block observed violations
+        run: |
+          python - <<'PY'
+          from collections import Counter
+          from pathlib import Path
+          from src.cq_semantics import write_diagnostics, blocking_findings
+          reports = Path("${{ env.OUT_PATH }}/reports")
+          rows = write_diagnostics(reports / "sparql_cq_test_results.csv",
+                                   reports / "cq_semantic_diagnostics.csv")
+          print(dict(Counter(row["diagnostic_status"] for row in rows)))
+          blockers = blocking_findings(rows)
+          if blockers:
+              raise SystemExit(f"CQ semantic findings: {blockers}")
+          PY
+      - name: Upload additive CQ diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cq-semantic-diagnostics
+          path: ${{ env.OUT_PATH }}/reports/cq_semantic_diagnostics.csv
+          if-no-files-found: error
 
       - name: Upload CQ results
         if: always()

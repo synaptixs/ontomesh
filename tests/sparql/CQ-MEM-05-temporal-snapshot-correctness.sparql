@@ -1,37 +1,35 @@
 # CQ-MEM-05 — Does temporal snapshot return correct state at a given timestamp?
-# ─────────────────────────────────────────────────────────────────────────────
-# Verifies the point-in-time snapshot operation: given a target timestamp T,
-# the query must return only observations that:
-#   (a) were generated at or before T (transaction-time constraint)
-#   (b) are not invalidated (no prov:wasInvalidatedBy property present)
-#
-# This is the correctness test for TQ-01 (point-in-time snapshot template)
-# and the memory.snapshot() method.
-#
-# Pass condition (PASS-STRUCTURAL): The query pattern is structurally valid
-# against the ontology TBox. With ABox instance data present, it returns
-# the set of valid observations at any given timestamp.
-#
-# Bound variables:
-#   ?record, ?entity, ?method, ?generated
+# Explicit ?at (timezone-aware xsd:dateTime) can be supplied as an initial
+# binding by a test caller. The unparameterized legacy CQ runner uses the
+# latest known generation timestamp as a deterministic cutoff, not wall time.
+# This checks the existing current-noninvalidated snapshot contract, not
+# historical invalidation visibility. The semantic diagnostic remains
+# unvalidated until real point-in-time evidence is available.
+# Bound variables: ?record, ?entity, ?method, ?generated
 
 PREFIX prov: <http://www.w3.org/ns/prov#>
 PREFIX tmf:  <https://ontology.example.com/tmf/>
+PREFIX xsd:  <http://www.w3.org/2001/XMLSchema#>
 
 SELECT ?record ?entity ?method ?generated
 WHERE {
+    {
+        SELECT (MAX(?known) AS ?latest)
+        WHERE {
+            ?knownRecord a tmf:ObservationRecord ; prov:generatedAtTime ?known .
+            FILTER (DATATYPE(?known) = xsd:dateTime && TZ(?known) != "")
+        }
+    }
+    BIND(COALESCE(?at, ?latest) AS ?cutoff)
     ?record a tmf:ObservationRecord ;
             tmf:entity_iri        ?entity ;
             tmf:derivation_method ?method ;
             prov:generatedAtTime  ?generated .
 
-    # Exclude invalidated records — they are not valid at any snapshot time
-    FILTER NOT EXISTS {
-        ?record prov:wasInvalidatedBy ?inv .
-    }
-
-    # Ensure the generation timestamp is populated
-    FILTER (BOUND(?generated))
+    FILTER NOT EXISTS { ?record prov:wasInvalidatedBy ?inv }
+    FILTER (DATATYPE(?generated) = xsd:dateTime && TZ(?generated) != ""
+            && DATATYPE(?cutoff) = xsd:dateTime && TZ(?cutoff) != ""
+            && ?generated <= ?cutoff)
 }
-ORDER BY DESC(?generated)
+ORDER BY DESC(?generated) ?record ?entity ?method
 LIMIT 10

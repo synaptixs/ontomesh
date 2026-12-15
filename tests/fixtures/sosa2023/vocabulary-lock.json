@@ -1,0 +1,91 @@
+{
+  "upstream": "w3c/sdw-sosa-ssn",
+  "commit": "e6f4ed1e0575dcf781c68271760f2bb1f1f60854",
+  "source_commit_date": "2026-12-04",
+  "draft_reference": "https://www.w3.org/TR/2026/WD-vocab-ssn-2023-20261204/",
+  "scope": "Reviewed upstream core SOSA/SSN and system extension snapshot, not asserted byte-identical to W3C publication endpoints",
+  "licenses": [
+    "http://www.w3.org/Consortium/Legal/2015/copyright-software-and-document",
+    "http://www.opengeospatial.org/ogc/Software"
+  ],
+  "modules": [
+    {
+      "path": "ssn/rdf/ontology/core/sosa.ttl",
+      "git_blob_sha1": "f9e2fb53ee037db33d5e89fb504c75a81d6fd8f4",
+      "sha256": "c58d6b70206c1044d03632a9136235fef1650ea9159ab307fcd71acb3decae6b",
+      "size": 3953
+    },
+    {
+      "path": "ssn/rdf/ontology/core/sosa-common.ttl",
+      "git_blob_sha1": "de48c46e77c0e104bfdcc60aeb449dcafc5607c7",
+      "sha256": "240650855e78b5cb3d1d7f126c3e33864459aa9c39ff62fb3775d8c6b130b077",
+      "size": 33617
+    },
+    {
+      "path": "ssn/rdf/ontology/core/sosa-observation.ttl",
+      "git_blob_sha1": "1a42287ab8d0a86dee8040e42cba36c756086612",
+      "sha256": "347675d9e8861755b095c4e9f95893dcec6e3297baf8de565a185bbe8f0e2a26",
+      "size": 21789
+    },
+    {
+      "path": "ssn/rdf/ontology/core/sosa-actuation.ttl",
+      "git_blob_sha1": "a9b408e95c114c6ba467a06ba9a11a38aafa43b8",
+      "sha256": "e8ea9e0de50ba3674cba866a5f93855f6c04a8d8ed286cc2c3c38e802691dd80",
+      "size": 15023
+    },
+    {
+      "path": "ssn/rdf/ontology/core/sosa-sampling.ttl",
+      "git_blob_sha1": "b6d727c4c287e67073a8dea096c72accbcdcb671",
+      "sha256": "0983bfb24173f2b7dda610c47cd91db9c541caeb3ee3328292d62eb225bd4cbc",
+      "size": 22944
+    },
+    {
+      "path": "ssn/rdf/ontology/core/sosa-deprecated.ttl",
+      "git_blob_sha1": "aa595c91faa7cf01943fa30db2eceda019f996bb",
+      "sha256": "4b0fdfd89aaa85329b27a7b7e7d17655d02cef190d0ad0ad015c0f1b2fa4d5c8",
+      "size": 4446
+    },
+    {
+      "path": "ssn/rdf/ontology/core/ssn.ttl",
+      "git_blob_sha1": "877e418a5cbbf66daa2668aa6af8947946dc3f11",
+      "sha256": "c0a92b515ff13e01267bb42a66792dc68b9b1eee508e85d981ec665d7185ade4",
+      "size": 5098
+    },
+    {
+      "path": "ssn/rdf/ontology/core/ssn-common.ttl",
+      "git_blob_sha1": "e86fa6cfdfb90246c39e3f94a82b09dee71d214a",
+      "sha256": "39ef8e61c6e67f7df0899f83994922c0278cb2d21839c7e345402cc3818c6c03",
+      "size": 6577
+    },
+    {
+      "path": "ssn/rdf/ontology/core/ssn-observation.ttl",
+      "git_blob_sha1": "e712569155e6b202dd14c7af8d87243751337d17",
+      "sha256": "56970c6afa311490f7aec30d35174ffd4d8a80e39cf9b87e3048684cfa79752e",
+      "size": 5313
+    },
+    {
+      "path": "ssn/rdf/ontology/core/ssn-actuation.ttl",
+      "git_blob_sha1": "3b2c8208525e73a3f488bc41530595a06976de41",
+      "sha256": "f96006c1610d327d4d5fd66344d5401c04a378fc414763fc274dcdbdf8aa76dd",
+      "size": 4512
+    },
+    {
+      "path": "ssn/rdf/ontology/core/ssn-sampling.ttl",
+      "git_blob_sha1": "74b9e591a1002b5fe2824d2d2a6707de19ed3037",
+      "sha256": "b994c00834e494a6c67d3d78c38a2ae4934857c0bc87ce649f04e1aed19e7d72",
+      "size": 7121
+    },
+    {
+      "path": "ssn/rdf/ontology/core/ssn-deprecated.ttl",
+      "git_blob_sha1": "0c0f2b3be948b5d1498705a263eca93b5b136463",
+      "sha256": "b900ef90e322a209a180e44d75c2770e50d640bf60b47d09331c22231b9dc190",
+      "size": 15551
+    },
+    {
+      "path": "ssn/rdf/ontology/extensions/sosa-system.ttl",
+      "git_blob_sha1": "58d73aa6956938e087c76d733bbcfd5737598383",
+      "sha256": "b859c5f37dca02176495ecd8dcabde4ec8429a5ebf010bea7fbfa06a862d7e72",
+      "size": 7367
+    }
+  ]
+}

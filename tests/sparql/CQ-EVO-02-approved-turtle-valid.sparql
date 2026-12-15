@@ -5,8 +5,9 @@
 # An APPROVED proposal with an empty (or whitespace-only) diff indicates
 # a workflow error — governance should flag it.
 #
-# Pass condition: at least one APPROVED proposal exists and all APPROVED
-# rows have non-empty candidate_turtle strings.
+# Pass condition: no approved proposal has a missing, nonliteral, short
+# or whitespace-only candidateTurtle. Population and actual Turtle/OWL
+# validation must be demonstrated independently.
 #
 # Priority: High
 # Validates: Workstream 2 — CI/CD auto-versioning gate
@@ -19,11 +20,13 @@ PREFIX xsd:  <http://www.w3.org/2001/XMLSchema#>
 SELECT ?proposal ?title ?turtle
 WHERE {
     ?proposal a evo:EvolutionProposal ;
-              evo:status           "APPROVED" ;
-              evo:title            ?title ;
-              evo:candidateTurtle  ?turtle .
+              evo:status           "APPROVED" .
+    OPTIONAL { ?proposal evo:title ?title . }
+    OPTIONAL { ?proposal evo:candidateTurtle ?turtle . }
 
-    # Flag empty or whitespace-only Turtle as a failure
-    FILTER (STRLEN(STR(?turtle)) < 10)
+    # Retain the existing minimum-length guard and catch missing or
+    # nonliteral candidates and whitespace of any length.
+    FILTER (!BOUND(?turtle) || !isLiteral(?turtle) ||
+            STRLEN(STR(?turtle)) < 10 || REGEX(STR(?turtle), "^\\s*$"))
 }
 LIMIT 20
