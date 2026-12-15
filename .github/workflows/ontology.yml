@@ -7,11 +7,24 @@ on:
       - "src/**.py"
       - "onboard.py"
       - "toolkit.py"
+      - "compliance/**.py"
+      - "ontoforge/**.py"
+      - "wizard/strict_compliance.py"
+      - "tests/test_compliance_bundle_contract.py"
+      - "pyproject.toml"
+      - "requirements.txt"
+      - "Dockerfile"
+      - ".dockerignore"
+      - "scripts/m1_container_smoke.py"
+      - "tests/test_docker.py"
+      - "tests/test_internal_share.py"
+      - "compose.yml"
+      - ".github/workflows/publish-image.yml"
       - "tests/sparql/**.sparql"
+      - ".github/workflows/ontology.yml"
       - "tests/test_sosa_ssn_preflight.py"
       - "tests/test_sosa_profiles.py"
       - "tests/test_cq_semantics.py"
-      - "tests/test_compliance_bundle_contract.py"
       - "compliance/strict_bundle.py"
       - "ontoforge/cli.py"
       - "tests/test_postgres_backend.py"
@@ -19,9 +32,6 @@ on:
       - "wizard/ontologies_store.py"
       - "tests/fixtures/sosa2023/**"
       - "scripts/validate_sosa_vocabulary.py"
-      - "requirements.txt"
-      - "pyproject.toml"
-      - ".github/workflows/ontology.yml"
   push:
     branches:
       - main
@@ -100,7 +110,7 @@ jobs:
           ONTOMESH_SOSA_FIXTURE_OUT: sosa-evidence/synthetic
         run: |
           mkdir -p sosa-evidence
-          python -m pytest -q tests/test_sosa_ssn_preflight.py tests/test_sosa_profiles.py tests/test_cq_semantics.py tests/test_compliance_bundle_contract.py --strict-markers --junitxml=sosa-evidence/junit.xml --cov=src.sosa_profile --cov=src.sosa_projection --cov=src.sosa_drift_adapter --cov=src.sosa_drift_store --cov=src.cq_semantics --cov=compliance.strict_bundle --cov=ontoforge.cli --cov-branch --cov-report=term-missing --cov-report=json:sosa-evidence/coverage.json
+          python -m pytest -q tests/test_sosa_ssn_preflight.py tests/test_sosa_profiles.py tests/test_cq_semantics.py --strict-markers --junitxml=sosa-evidence/junit.xml --cov=src.sosa_profile --cov=src.sosa_projection --cov=src.sosa_drift_adapter --cov=src.sosa_drift_store --cov=src.cq_semantics --cov-branch --cov-report=term-missing --cov-report=json:sosa-evidence/coverage.json
       - name: Enforce coverage and reject skipped tests
         run: |
           python - <<'PY'
@@ -113,7 +123,7 @@ jobs:
           if line < 95 or branch < 90:
               raise SystemExit("SOSA coverage below mandatory threshold")
           files = json.load(open("sosa-evidence/coverage.json"))["files"]
-          for module in ("sosa_drift_adapter.py", "sosa_drift_store.py", "cq_semantics.py", "strict_bundle.py", "ontoforge/cli.py"):
+          for module in ("sosa_drift_adapter.py", "sosa_drift_store.py", "cq_semantics.py"):
               matches = [d["summary"] for path, d in files.items() if path.endswith(module)]
               if len(matches) != 1:
                   raise SystemExit(f"Missing or ambiguous coverage: {module}")
@@ -123,32 +133,7 @@ jobs:
           cases = ET.parse("sosa-evidence/junit.xml").findall(".//testcase")
           if not cases or any(c.find("skipped") is not None for c in cases):
               raise SystemExit("missing or skipped mandatory test")
-          bundle_cases = [c for c in cases if c.get("classname", "").endswith("test_compliance_bundle_contract")]
-          if len(bundle_cases) < 90:
-              raise SystemExit("missing mandatory compliance bundle contract tests")
           PY
-      - name: Build distributions and test installed strict consumer (no publish)
-        if: matrix.python == '3.12'
-        run: |
-          python -m pip install build twine
-          python -m build --outdir sosa-evidence/distributions
-          python -m twine check --strict sosa-evidence/distributions/*
-          sha256sum sosa-evidence/distributions/* > sosa-evidence/distribution-sha256.txt
-          wheel=$(realpath sosa-evidence/distributions/*.whl)
-          python -m venv "$RUNNER_TEMP/ontomesh-smoke"
-          smoke="$RUNNER_TEMP/ontomesh-smoke/bin"
-          "$smoke/pip" install "$wheel[strict-compliance]"
-          "$smoke/pip" check
-          cd "$RUNNER_TEMP"
-          "$smoke/python" -c 'from importlib.metadata import version; import ontoforge; import compliance.strict_bundle; assert ontoforge.__version__ == version("ontoforge")'
-          "$smoke/ontoforge" verify-compliance --help
-          if "$smoke/ontoforge" verify-compliance nonexistent.zip --policy nonexistent.json --artifact-id absent --policy-sha256 "$(printf '%064d' 0)"; then
-            echo "Unexpected acceptance by installed strict verifier"
-            exit 1
-          else
-            status=$?
-            test "$status" -eq 1
-          fi
       - name: Inventory tracked vocabulary references
         run: |
           git grep -l -i -E 'sosa:|ssn:|www\.w3\.org/ns/(sosa|ssn)/|SOSA_NS|SSN_NS' > sosa-evidence/vocabulary-files.txt
@@ -170,8 +155,132 @@ jobs:
           path: sosa-evidence/
           if-no-files-found: error
 
-  # Compare full documented pytest suite against the PR base, with identical
-  # test selection. Existing debt is reported, never silently called a pass.
+  strict-compliance:
+    name: Strict compliance (Python ${{ matrix.python }})
+    runs-on: ubuntu-latest
+    needs: generate
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.10", "3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install test dependencies
+        run: pip install -e '.[test,wizard]'
+      - name: Run strict compliance tests and coverage
+        run: |
+          mkdir -p compliance-evidence
+          python -m pytest -q tests/test_compliance_bundle_contract.py --strict-markers --junitxml=compliance-evidence/junit.xml --cov=compliance.strict_bundle --cov=ontoforge.cli --cov=wizard.strict_compliance --cov-branch --cov-report=term-missing --cov-report=json:compliance-evidence/coverage.json
+      - name: Enforce coverage and reject skipped tests
+        run: |
+          python - <<'PY'
+          import json
+          import xml.etree.ElementTree as ET
+          t = json.load(open("compliance-evidence/coverage.json"))["totals"]
+          line = 100*t["covered_lines"]/t["num_statements"]
+          branch = 100*t["covered_branches"]/t["num_branches"]
+          print(f"line={line:.2f}% branch={branch:.2f}%")
+          if line < 95 or branch < 90:
+              raise SystemExit("Strict compliance coverage below mandatory threshold")
+          files = json.load(open("compliance-evidence/coverage.json"))["files"]
+          for module in ("strict_bundle.py", "ontoforge/cli.py", "wizard/strict_compliance.py"):
+              matches = [d["summary"] for path, d in files.items() if path.endswith(module)]
+              if len(matches) != 1:
+                  raise SystemExit(f"Missing or ambiguous coverage: {module}")
+              s = matches[0]
+              if 100*s["covered_lines"]/s["num_statements"] < 95 or 100*s["covered_branches"]/s["num_branches"] < 90:
+                  raise SystemExit(f"{module} coverage below mandatory threshold")
+          cases = ET.parse("compliance-evidence/junit.xml").findall(".//testcase")
+          if not cases or any(c.find("skipped") is not None for c in cases):
+              raise SystemExit("missing or skipped mandatory test")
+          bundle_cases = [c for c in cases if c.get("classname", "").endswith("test_compliance_bundle_contract")]
+          if len(bundle_cases) < 125:
+              raise SystemExit("missing mandatory compliance bundle contract tests")
+          PY
+      - name: Build distributions and test installed strict consumer (no publish)
+        if: matrix.python == '3.12'
+        run: |
+          python -m pip install build twine
+          # Export only tracked content from the exact tested merge checkout.
+          # CI reports, editable install metadata and untracked files cannot
+          # enter the build context, even if setuptools discovers namespaces.
+          release_src=$(mktemp -d "$RUNNER_TEMP/ontomesh-release-src.XXXXXX")
+          git archive HEAD | tar -x -C "$release_src"
+          python -m build --outdir "$PWD/compliance-evidence/distributions" "$release_src"
+          python -m twine check --strict compliance-evidence/distributions/*
+          python - <<'PY'
+          import tarfile
+          import zipfile
+          from pathlib import Path, PurePosixPath
+          root = Path("compliance-evidence/distributions")
+          wheel, = root.glob("*.whl")
+          sdist, = root.glob("*.tar.gz")
+          forbidden = {"compliance-evidence", "regression-evidence", "service-evidence",
+                       ".git", ".github", ".pytest_cache", "__pycache__", "build", "dist"}
+          with zipfile.ZipFile(wheel) as archive:
+              if archive.testzip() is not None:
+                  raise SystemExit("Corrupt wheel member")
+              wheel_names = archive.namelist()
+          with tarfile.open(sdist, "r:gz") as archive:
+              sdist_names = archive.getnames()
+          for names in (wheel_names, sdist_names):
+              if not names:
+                  raise SystemExit("Empty distribution")
+              for name in names:
+                  parts = PurePosixPath(name).parts
+                  if forbidden.intersection(parts) or ".." in parts or name.startswith("/"):
+                      raise SystemExit(f"Forbidden distribution member: {name}")
+          for path in ("compliance/strict_bundle.py", "ontoforge/cli.py", "wizard/strict_compliance.py"):
+              if path not in wheel_names or not any(n.endswith("/" + path) for n in sdist_names):
+                  raise SystemExit(f"Missing strict consumer: {path}")
+          print(f"Distribution contents checked: wheel={len(wheel_names)}, sdist={len(sdist_names)}")
+          PY
+          sha256sum compliance-evidence/distributions/* > compliance-evidence/distribution-sha256.txt
+          wheel=$(realpath compliance-evidence/distributions/*.whl)
+          python -m venv "$RUNNER_TEMP/ontomesh-smoke"
+          smoke="$RUNNER_TEMP/ontomesh-smoke/bin"
+          "$smoke/python" -m pip install --upgrade "pip==26.3.1"
+          "$smoke/pip" install "$wheel[strict-compliance,wizard]"
+          "$smoke/pip" check
+          cd "$RUNNER_TEMP"
+          "$smoke/python" -c 'from importlib.metadata import version; import ontoforge; import compliance.strict_bundle; from wizard.strict_compliance import create_app; assert ontoforge.__version__ == version("ontoforge")'
+          "$smoke/ontoforge" verify-compliance --help
+          if "$smoke/ontoforge" verify-compliance nonexistent.zip --policy nonexistent.json --artifact-id absent --policy-sha256 "$(printf '%064d' 0)"; then
+            echo "Unexpected acceptance by installed strict verifier"
+            exit 1
+          else
+            status=$?
+            test "$status" -eq 1
+          fi
+      - name: Independently audit installed strict dependencies
+        if: matrix.python == '3.12'
+        run: |
+          set -eu
+          smoke="$RUNNER_TEMP/ontomesh-smoke/bin"
+          "$smoke/python" -c 'import importlib.metadata as m; print("\n".join(sorted(f"{d.metadata[chr(78)+chr(97)+chr(109)+chr(101)]}=={d.version}" for d in m.distributions() if d.metadata[chr(78)+chr(97)+chr(109)+chr(101)].lower() != "ontoforge")))' > compliance-evidence/installed-dependencies.txt
+          python -m venv "$RUNNER_TEMP/audit"
+          "$RUNNER_TEMP/audit/bin/python" -m pip install --upgrade "pip==26.3.1"
+          "$RUNNER_TEMP/audit/bin/pip" install pip-audit
+          "$RUNNER_TEMP/audit/bin/pip-audit" --strict --no-deps --disable-pip -r compliance-evidence/installed-dependencies.txt --format json --output compliance-evidence/dependency-audit.json
+      - name: Record exact checkout
+        if: always()
+        run: |
+          mkdir -p compliance-evidence
+          git rev-parse HEAD > compliance-evidence/checkout-sha.txt
+          printf '%s\n' "$GITHUB_RUN_ID" > compliance-evidence/run-id.txt
+      - name: Upload strict compliance evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: strict-compliance-${{ matrix.python }}
+          path: compliance-evidence/
+          if-no-files-found: error
+
   full-python-regression:
     name: Full Python regression comparison
     if: github.event_name == 'pull_request'
@@ -267,8 +376,6 @@ jobs:
           path: regression-evidence/
           if-no-files-found: error
 
-  # Mandatory live-service tests omitted from the historical Python comparison.
-  # Disposable runner-local services only; never use deployment credentials.
   service-backed-regression:
     name: PostgreSQL and Redis integration gate
     if: github.event_name == 'pull_request'
@@ -376,6 +483,86 @@ jobs:
         with:
           name: service-backed-regression
           path: service-evidence/
+          if-no-files-found: error
+
+
+  # Version tags also publish container images. Validate both architectures
+  # before release; this job never logs in or pushes to a registry.
+  release-image-preflight:
+    name: Release image preflight (${{ matrix.arch }})
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - name: Build committed default image without publication
+        run: |
+          set -eu
+          mkdir -p image-evidence
+          git rev-parse HEAD > image-evidence/checkout-sha.txt
+          printf '%s\n' "$GITHUB_RUN_ID" > image-evidence/run-id.txt
+          context=$(mktemp -d "$RUNNER_TEMP/ontomesh-image.XXXXXX")
+          git archive HEAD | tar -x -C "$context"
+          base_ref=$(awk '/^FROM python:/ {print $2; exit}' "$context/Dockerfile")
+          printf '%s\n' "$base_ref" > image-evidence/base-ref.txt
+          docker buildx imagetools inspect --raw "$base_ref" > image-evidence/base-index.json
+          docker buildx build --pull --platform linux/${{ matrix.arch }} --load --tag ontomesh-preflight:local "$context"
+          docker image inspect ontomesh-preflight:local > image-evidence/image.json
+          docker run --rm --network none --entrypoint apk ontomesh-preflight:local info -vv > image-evidence/os-packages.txt
+          for python in /usr/local/bin/python /opt/venv/bin/python; do
+            docker run --rm --network none --entrypoint "$python" ontomesh-preflight:local -c 'import importlib.metadata as m,json; print(json.dumps(sorted((d.metadata["Name"],d.version) for d in m.distributions())))' > "image-evidence/$(echo "$python" | tr / _)-packages.json"
+          done
+          test "$(docker image inspect --format '{{.Architecture}}' ontomesh-preflight:local)" = "${{ matrix.arch }}"
+      - name: Verify default image version, nonroot user and legacy health
+        run: |
+          set -euo pipefail
+          expected=$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
+          docker compose -f compose.yml config > /dev/null
+          docker run --rm --network none --entrypoint python ontomesh-preflight:local -c 'import os, sys, ontoforge; assert os.getuid() == 10001; assert os.getgid() == 10001; assert ontoforge.__version__ == sys.argv[1]' "$expected"
+          docker run --rm --network none --entrypoint ontoforge ontomesh-preflight:local --help > image-evidence/cli-help.txt
+          docker volume create ontomesh-preflight-data
+          docker run -d --network none --name ontomesh-preflight -v ontomesh-preflight-data:/data ontomesh-preflight:local
+          trap 'docker logs ontomesh-preflight > image-evidence/container.log 2>&1 || true; docker rm -f ontomesh-preflight >/dev/null 2>&1 || true' EXIT
+          for attempt in $(seq 1 90); do
+            if docker exec ontomesh-preflight curl -fsS http://127.0.0.1:5051/live > image-evidence/live.txt; then
+              python3 -c 'import json,sys; d=json.load(open("image-evidence/live.txt")); assert d["status"]=="alive" and d["version"]==sys.argv[1]' "$expected"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo 'Default image liveness did not pass' >&2
+          exit 1
+      - name: Validate actual signed and denied strict paths in default image
+        run: |
+          set -euo pipefail
+          docker run --rm -i --network none -v ontomesh-preflight-data:/data --entrypoint python ontomesh-preflight:local - < scripts/m1_container_smoke.py | tee image-evidence/strict-smoke.txt
+          docker run --rm --network none -v ontomesh-preflight-data:/data --entrypoint python ontomesh-preflight:local -c 'import sqlite3; assert sqlite3.connect("/data/m1-smoke.sqlite").execute("SELECT value FROM probe").fetchone()==(42,)'
+      - name: Remove disposable preflight volume
+        if: always()
+        run: docker volume rm ontomesh-preflight-data || true
+      - name: Scan local image before release (no push)
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: ontomesh-preflight:local
+          format: json
+          output: image-evidence/trivy.json
+          severity: CRITICAL,HIGH
+          exit-code: "1"
+          ignore-unfixed: false
+          vuln-type: os,library
+      - name: Upload image preflight evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-image-${{ matrix.arch }}
+          path: image-evidence/
           if-no-files-found: error
 
   # ── Stage 1b: Artifact quality ratchet ───────────────────────────────────

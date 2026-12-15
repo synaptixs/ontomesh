@@ -626,3 +626,170 @@ def test_packaged_cli_module_entrypoint(monkeypatch, capsys):
             runpy.run_module("ontoforge.cli", run_name="__main__")
     assert exc.value.code == 0
     assert "--policy-sha256" in capsys.readouterr().out
+
+
+# The HTTP consumer is intentionally a separate WSGI application, not an
+# authenticated-looking route on the historical unauthenticated wizard.
+_WEB_TOKEN = "a" * 43
+
+
+@pytest.fixture
+def web_config(exported, trusted_policy, tmp_path):
+    policy_path, policy = trusted_policy
+    policy_path.write_text(json.dumps(policy))
+    config = {
+        "policy_path": str(policy_path),
+        "policy_sha256": hashlib.sha256(policy_path.read_bytes()).hexdigest(),
+        "artifacts": {
+            "artifact-1": {"path": str(exported[0]),
+                           "token_sha256": hashlib.sha256(_WEB_TOKEN.encode()).hexdigest()},
+            "artifact-2": {"path": str(exported[0]),
+                           "token_sha256": hashlib.sha256(b"b" * 43).hexdigest()},
+        },
+    }
+    path = tmp_path / "web-config.json"
+    path.write_text(json.dumps(config))
+    return path, config
+
+
+def _web_post(client, identifier="artifact-1", token=_WEB_TOKEN):
+    return client.post("/api/comply/strict/verify", json={"artifact_id": identifier},
+                       headers={"Authorization": "Bearer " + token})
+
+
+def test_strict_web_verifies_real_export_and_isolates_legacy(
+        exported, web_config, monkeypatch):
+    from wizard.strict_compliance import create_app
+    monkeypatch.setenv("ONTOMESH_STRICT_WEB_CONFIG", str(web_config[0]))
+    def no_legacy(*args, **kwargs):
+        pytest.fail("strict web must never call legacy verifier")
+    monkeypatch.setattr(bundle, "verify_bundle", no_legacy)
+    client = create_app().test_client()
+    response = _web_post(client)
+    assert response.status_code == 200
+    assert response.json == {"ok": True, "verification": "strict", "sha256": exported[2]}
+    assert response.headers["Cache-Control"] == "no-store"
+    assert "Access-Control-Allow-Origin" not in response.headers
+    assert client.post("/api/comply/verify", json={"bundle_path": str(exported[0])}).status_code == 404
+
+
+@pytest.mark.parametrize("scenario", ["wrong-token", "cross-artifact", "unknown",
+                                      "missing", "bad-scheme", "short-token"])
+def test_strict_web_denies_before_verification(web_config, monkeypatch, scenario):
+    from wizard.strict_compliance import create_app
+    def no_verify(*args, **kwargs):
+        pytest.fail("unauthorized request reached verifier")
+    monkeypatch.setattr(strict, "verify_registered_bundle", no_verify)
+    client = create_app(web_config[0]).test_client()
+    identifier = "artifact-2" if scenario == "cross-artifact" else (
+        "unknown" if scenario == "unknown" else "artifact-1")
+    header = {
+        "wrong-token": "Bearer " + "z" * 43,
+        "cross-artifact": "Bearer " + _WEB_TOKEN,
+        "unknown": "Bearer " + _WEB_TOKEN,
+        "missing": "",
+        "bad-scheme": "Basic " + _WEB_TOKEN,
+        "short-token": "Bearer x",
+    }[scenario]
+    response = client.post("/api/comply/strict/verify", json={"artifact_id": identifier},
+                           headers={"Authorization": header})
+    assert response.status_code == 403
+    assert response.json == {"ok": False, "verification": "strict"}
+
+
+@pytest.mark.parametrize("body", [
+    None, [], {}, {"artifact_id": 1}, {"artifact_id": "../secret"},
+    {"artifact_id": "artifact-1", "bundle_path": "/etc/passwd"},
+    {"artifact_id": "artifact-1", "policy_sha256": "0" * 64},
+])
+def test_strict_web_rejects_untrusted_request_fields(web_config, body):
+    from wizard.strict_compliance import create_app
+    client = create_app(web_config[0]).test_client()
+    response = client.post("/api/comply/strict/verify", json=body,
+                           headers={"Authorization": "Bearer " + _WEB_TOKEN})
+    assert response.status_code == 400
+    assert response.json == {"ok": False, "verification": "strict"}
+
+
+def test_strict_web_rejects_query_parameters_and_oversize(web_config):
+    from wizard.strict_compliance import create_app
+    client = create_app(web_config[0]).test_client()
+    response = client.post("/api/comply/strict/verify?policy_path=bad",
+                           json={"artifact_id": "artifact-1"})
+    assert response.status_code == 400
+    response = client.post("/api/comply/strict/verify", json={"artifact_id": "x" * 5000})
+    assert response.status_code == 413
+
+
+@pytest.mark.parametrize("target", ["archive", "policy"])
+def test_strict_web_rejects_modified_pinned_bytes(exported, web_config, target):
+    from wizard.strict_compliance import create_app
+    client = create_app(web_config[0]).test_client()
+    path = exported[0] if target == "archive" else Path(web_config[1]["policy_path"])
+    path.write_bytes(path.read_bytes() + b"tamper")
+    response = _web_post(client)
+    assert response.status_code == 422
+    assert response.json == {"ok": False, "verification": "strict"}
+    assert str(path) not in response.get_data(as_text=True)
+
+
+def test_strict_web_missing_crypto_fails_closed(web_config, monkeypatch):
+    import sys
+    from wizard.strict_compliance import create_app
+    client = create_app(web_config[0]).test_client()
+    monkeypatch.setitem(sys.modules, "compliance.strict_bundle", None)
+    assert _web_post(client).status_code == 503
+
+
+@pytest.mark.parametrize("scenario", [
+    "nonobject", "extra-key", "policy-type", "relative-policy", "pin-type",
+    "bad-pin", "empty-artifacts", "artifacts-type", "bad-id", "entry-type",
+    "extra-entry", "path-type", "relative-path", "token-type", "bad-token",
+    "oversized",
+])
+def test_strict_web_rejects_invalid_operator_configuration(web_config, scenario):
+    from wizard.strict_compliance import create_app
+    path, config = web_config
+    entry = config["artifacts"]["artifact-1"]
+    if scenario == "nonobject":
+        config = []
+    elif scenario == "extra-key":
+        config["unexpected"] = True
+    elif scenario == "policy-type":
+        config["policy_path"] = 42
+    elif scenario == "relative-policy":
+        config["policy_path"] = "relative.json"
+    elif scenario == "pin-type":
+        config["policy_sha256"] = None
+    elif scenario == "bad-pin":
+        config["policy_sha256"] = "bad"
+    elif scenario == "empty-artifacts":
+        config["artifacts"] = {}
+    elif scenario == "artifacts-type":
+        config["artifacts"] = []
+    elif scenario == "bad-id":
+        config["artifacts"] = {"../bad": entry}
+    elif scenario == "entry-type":
+        config["artifacts"]["artifact-1"] = []
+    elif scenario == "extra-entry":
+        entry["extra"] = True
+    elif scenario == "path-type":
+        entry["path"] = None
+    elif scenario == "relative-path":
+        entry["path"] = "../bundle.zip"
+    elif scenario == "token-type":
+        entry["token_sha256"] = None
+    elif scenario == "bad-token":
+        entry["token_sha256"] = "bad"
+    path.write_text(" " * (1024 * 1024 + 1) if scenario == "oversized" else json.dumps(config))
+    with pytest.raises(ValueError, match="invalid strict web configuration"):
+        create_app(path)
+
+
+def test_strict_web_requires_operator_configuration(monkeypatch, tmp_path):
+    from wizard.strict_compliance import create_app
+    monkeypatch.delenv("ONTOMESH_STRICT_WEB_CONFIG", raising=False)
+    with pytest.raises(KeyError):
+        create_app()
+    with pytest.raises(FileNotFoundError):
+        create_app(tmp_path / "missing.json")
