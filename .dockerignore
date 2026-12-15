@@ -50,7 +50,8 @@ benchmarks/out/
 # ── Documentation that doesn't ship in the runtime image ───
 docs/
 *.md
-!README.md            # …except the README — pyproject reads it.
+# Re-admit the actual package README; Docker patterns do not support inline comments.
+!README.md
 
 # ── Docker / deployment configs (these don't belong IN the image) ──
 Dockerfile

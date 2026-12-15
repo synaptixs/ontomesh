@@ -1,21 +1,4 @@
-"""P2.1 — Dockerfile lint-style tests.
-
-We don't actually `docker build` in CI (slow + requires the daemon).
-Instead we statically verify the Dockerfile + .dockerignore follow
-the rules the team agreed on:
-
-- Multi-stage build (builder → runtime).
-- Slim Python base.
-- Non-root final user (uid 10001).
-- HEALTHCHECK declared and hits /health.
-- ENTRYPOINT runs the ``ontoforge-wizard`` console script (not a raw
-  ``python wizard/app.py``) so the install surface and the runtime
-  surface stay in sync.
-- .dockerignore excludes the obvious context-bloaters.
-
-The actual `docker build` smoke-test is documented in the README /
-PR description and is run by hand before tagging a release.
-"""
+"""Dockerfile static contracts; real multiarch builds and scans run in CI."""
 
 from __future__ import annotations
 
@@ -54,10 +37,13 @@ def test_dockerfile_is_multi_stage(df_text):
 
 
 def test_dockerfile_uses_slim_python_base(df_text):
-    """Slim base — keeps the image small and signals intent."""
+    """Require the selected minimal Python 3.12 base pinned by digest."""
     bases = re.findall(r"^FROM\s+(\S+)", df_text, re.MULTILINE)
-    assert any("python:3.12-slim" in b for b in bases), \
-        f"expected python:3.12-slim base, found {bases}"
+    assert len([b for b in bases if re.fullmatch(
+        r"python:3\.12\.\d+-alpine3\.25@sha256:[0-9a-f]{64}", b
+    )]) == 1
+    assert "FROM patched-base AS builder" in df_text
+    assert "FROM patched-base AS runtime" in df_text
 
 
 def test_runtime_stage_is_non_root(df_text):
@@ -125,15 +111,11 @@ def test_python_unbuffered_set(df_text):
 
 
 def test_no_apt_lists_left_in_image(df_text):
-    """Every apt-get install must be followed by rm -rf /var/lib/apt/lists/*
-    so the apt cache doesn't bloat the image."""
-    apt_blocks = re.findall(
-        r"RUN apt-get update.*?(?=\n[A-Z]|\nUSER|\nFROM)",
-        df_text, re.DOTALL,
-    )
-    for block in apt_blocks:
-        assert "rm -rf /var/lib/apt/lists/*" in block, \
-            f"apt cache not cleaned in:\n{block}"
+    """Retain the package-cache contract with Alpine's package manager."""
+    assert "apt-get" not in df_text
+    apk_commands = re.findall(r"\bapk\s+(?:add|upgrade)\b[^\n]*", df_text)
+    assert len(apk_commands) >= 2
+    assert all("--no-cache" in cmd for cmd in apk_commands)
 
 
 # ── .dockerignore ─────────────────────────────────────────────────────
@@ -172,9 +154,8 @@ def test_dockerfile_installs_wizard_extra():
     present.  Without it, the entrypoint immediately crashes with
     ModuleNotFoundError: flask."""
     df_text = DOCKERFILE.read_text()
-    # Either ".[wizard]" or "-e .[wizard]" is fine.
-    assert "[wizard]" in df_text, \
-        "Dockerfile doesn't install the [wizard] extra"
+    assert "[wizard,strict-compliance]" in df_text, \
+        "Dockerfile must install both wizard and strict verification extras"
 
 
 def test_console_scripts_match_dockerfile_entrypoint():

@@ -15,6 +15,9 @@ on:
       - "requirements.txt"
       - "Dockerfile"
       - ".dockerignore"
+      - "scripts/m1_container_smoke.py"
+      - "tests/test_docker.py"
+      - "compose.yml"
       - ".github/workflows/publish-image.yml"
       - "tests/sparql/**.sparql"
       - ".github/workflows/ontology.yml"
@@ -408,29 +411,43 @@ jobs:
           printf '%s\n' "$GITHUB_RUN_ID" > image-evidence/run-id.txt
           context=$(mktemp -d "$RUNNER_TEMP/ontomesh-image.XXXXXX")
           git archive HEAD | tar -x -C "$context"
+          base_ref=$(awk '/^FROM python:/ {print $2; exit}' "$context/Dockerfile")
+          printf '%s\n' "$base_ref" > image-evidence/base-ref.txt
+          docker buildx imagetools inspect --raw "$base_ref" > image-evidence/base-index.json
           docker buildx build --pull --platform linux/${{ matrix.arch }} --load --tag ontomesh-preflight:local "$context"
           docker image inspect ontomesh-preflight:local > image-evidence/image.json
-          docker run --rm --network none --entrypoint dpkg-query ontomesh-preflight:local -W > image-evidence/os-packages.txt
-          docker run --rm --network none --entrypoint /usr/local/bin/python ontomesh-preflight:local -m pip list --format=json > image-evidence/base-python-packages.json
-          docker run --rm --network none --entrypoint /opt/venv/bin/python ontomesh-preflight:local -m pip list --format=json > image-evidence/venv-python-packages.json
-          docker run --rm --network none --entrypoint /opt/venv/bin/python ontomesh-preflight:local -m pip check
+          docker run --rm --network none --entrypoint apk ontomesh-preflight:local info -vv > image-evidence/os-packages.txt
+          for python in /usr/local/bin/python /opt/venv/bin/python; do
+            docker run --rm --network none --entrypoint "$python" ontomesh-preflight:local -c 'import importlib.metadata as m,json; print(json.dumps(sorted((d.metadata["Name"],d.version) for d in m.distributions())))' > "image-evidence/$(echo "$python" | tr / _)-packages.json"
+          done
           test "$(docker image inspect --format '{{.Architecture}}' ontomesh-preflight:local)" = "${{ matrix.arch }}"
       - name: Verify default image version, nonroot user and legacy health
         run: |
-          set -eu
+          set -euo pipefail
           expected=$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
-          docker run --rm --network none --entrypoint python ontomesh-preflight:local -c 'import os, sys, ontoforge; assert os.getuid() == 10001; assert ontoforge.__version__ == sys.argv[1]' "$expected"
+          docker compose -f compose.yml config > /dev/null
+          docker run --rm --network none --entrypoint python ontomesh-preflight:local -c 'import os, sys, ontoforge; assert os.getuid() == 10001; assert os.getgid() == 10001; assert ontoforge.__version__ == sys.argv[1]' "$expected"
           docker run --rm --network none --entrypoint ontoforge ontomesh-preflight:local --help > image-evidence/cli-help.txt
-          docker run -d --network none --name ontomesh-preflight ontomesh-preflight:local
+          docker volume create ontomesh-preflight-data
+          docker run -d --network none --name ontomesh-preflight -v ontomesh-preflight-data:/data ontomesh-preflight:local
           trap 'docker logs ontomesh-preflight > image-evidence/container.log 2>&1 || true; docker rm -f ontomesh-preflight >/dev/null 2>&1 || true' EXIT
           for attempt in $(seq 1 90); do
             if docker exec ontomesh-preflight curl -fsS http://127.0.0.1:5051/live > image-evidence/live.txt; then
+              python3 -c 'import json,sys; d=json.load(open("image-evidence/live.txt")); assert d["status"]=="alive" and d["version"]==sys.argv[1]' "$expected"
               exit 0
             fi
             sleep 2
           done
           echo 'Default image liveness did not pass' >&2
           exit 1
+      - name: Validate actual signed and denied strict paths in default image
+        run: |
+          set -euo pipefail
+          docker run --rm -i --network none -v ontomesh-preflight-data:/data --entrypoint python ontomesh-preflight:local - < scripts/m1_container_smoke.py | tee image-evidence/strict-smoke.txt
+          docker run --rm --network none -v ontomesh-preflight-data:/data --entrypoint python ontomesh-preflight:local -c 'import sqlite3; assert sqlite3.connect("/data/m1-smoke.sqlite").execute("SELECT value FROM probe").fetchone()==(42,)'
+      - name: Remove disposable preflight volume
+        if: always()
+        run: docker volume rm ontomesh-preflight-data || true
       - name: Scan local image before release (no push)
         uses: aquasecurity/trivy-action@v0.36.0
         with:
