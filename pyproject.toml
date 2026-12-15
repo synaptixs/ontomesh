@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ontoforge"
-version = "3.10.2"
+version = "3.11.0"
 description = "Ontomesh — the semantic system of record for your enterprise. Derive a formal model of the systems you already run, govern how it changes, and prove where every answer came from."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -131,7 +131,8 @@ neptune  = ["boto3>=1.35.0"]
 redis = ["redis>=5.0.0"]
 
 # ── Testing ──────────────────────────────────────────────────────────────
-test     = ["pytest>=8.2.2"]
+strict-compliance = ["cryptography>=44.0.1"]
+test     = ["pytest>=8.2.2", "pytest-cov>=6.0", "hypothesis>=6.100", "cryptography>=44.0.1"]
 
 # ── Convenience aggregate ────────────────────────────────────────────────
 all = [
@@ -160,6 +161,9 @@ all = [
     "boto3>=1.35.0",
     # test
     "pytest>=8.2.2",
+    "pytest-cov>=6.0",
+    "hypothesis>=6.100",
+    "cryptography>=44.0.1",
 ]
 
 [project.scripts]
@@ -197,6 +201,11 @@ include = [
 ]
 exclude = [
     "tests*",
+    "compliance-evidence*",
+    "regression-evidence*",
+    "service-evidence*",
+    "build*",
+    "dist*",
     "output*",
     "db*",
     "scripts*",
