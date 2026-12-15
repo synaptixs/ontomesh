@@ -92,82 +92,83 @@ def test_workflow_targets_ontomesh_image(workflow):
 
 
 def test_workflow_builds_multi_arch(workflow):
-    job = workflow["jobs"]["build-and-push"]
-    build_step = next(s for s in job["steps"]
-                      if "build-push-action" in (s.get("uses") or ""))
-    platforms = build_step["with"]["platforms"]
-    assert "linux/amd64" in platforms, \
-        "missing amd64 — Intel laptops + most cloud servers"
-    assert "linux/arm64" in platforms, \
-        "missing arm64 — Apple Silicon teammates"
+    """Both platform images must be built only inside the validation job."""
+    validate = workflow["jobs"]["validate"]
+    publish = workflow["jobs"]["build-and-push"]
+    build = next(s for s in validate["steps"] if "build-push-action" in s.get("uses", ""))
+    assert set(build["with"]["platforms"].split(",")) == {"linux/amd64", "linux/arm64"}
+    assert build["with"]["outputs"] == "type=image,name=127.0.0.1:5000/ontomesh:candidate,push=true,oci-mediatypes=true"
+    assert publish["needs"] == "validate"
+    assert publish["if"] == "github.event_name != 'pull_request'"
+    assert not any("build-push-action" in s.get("uses", "") for s in publish["steps"])
 
 
 def test_workflow_uses_gha_layer_cache(workflow):
-    """Without GHA cache, each tag rebuilds the full image from
-    scratch (~90 s).  With it, second tag of the same code is ~5 s."""
-    job = workflow["jobs"]["build-and-push"]
-    build_step = next(s for s in job["steps"]
-                      if "build-push-action" in (s.get("uses") or ""))
-    assert "type=gha" in build_step["with"].get("cache-from", "")
-    assert "type=gha" in build_step["with"].get("cache-to",   "")
+    """Retain the layer cache on the single nonpublishing build."""
+    build = next(s for s in workflow["jobs"]["validate"]["steps"] if "build-push-action" in s.get("uses", ""))
+    assert "type=gha" in build["with"]["cache-from"]
+    assert "type=gha" in build["with"]["cache-to"]
+    assert "mode=max" in build["with"]["cache-to"]
 
 
 # ── P3.6 — Supply chain hardening ────────────────────────────────────
 
 
 def test_workflow_attaches_sbom_and_provenance(workflow):
-    """build-push-action must emit both an SLSA provenance
-    attestation AND a SPDX SBOM as OCI artefacts."""
-    job = workflow["jobs"]["build-and-push"]
-    build_step = next(s for s in job["steps"]
-                      if "build-push-action" in (s.get("uses") or ""))
-    assert "provenance" in build_step["with"], \
-        "build-push-action missing provenance: attestation"
-    # mode=max gives the full SLSA build description, not just stub.
-    assert "max" in str(build_step["with"]["provenance"])
-    assert build_step["with"].get("sbom") is True or \
-           str(build_step["with"].get("sbom")) == "true"
+    """Both attestations are produced and preserved through archive transfer."""
+    steps = workflow["jobs"]["validate"]["steps"]
+    build = next(s for s in steps if "build-push-action" in s.get("uses", ""))
+    assert build["with"]["provenance"] == "mode=max"
+    assert build["with"]["sbom"] is True
+    resolve = next(s for s in steps if s.get("id") == "prepare")["run"]
+    assert "https://spdx.dev/Document" in resolve
+    assert "https://slsa.dev/provenance/" in resolve
+    freeze = next(s for s in steps if s.get("name", "").startswith("Freeze the scanned"))["run"]
+    assert 'cmp "release-evidence/$arch-attestation.json" "release-evidence/$arch-attestation-roundtrip.json"' in freeze
 
 
 def test_workflow_runs_trivy_scan(workflow):
-    """Every published image must be scanned for HIGH/CRITICAL CVEs
-    before signing.  The Trivy step uses aquasecurity/trivy-action."""
-    job = workflow["jobs"]["build-and-push"]
-    trivy_steps = [s for s in job["steps"]
-                   if "aquasecurity/trivy-action" in (s.get("uses") or "")]
-    assert len(trivy_steps) == 1
-    trivy = trivy_steps[0]
-    # Severity floor.
-    severity = str(trivy["with"]["severity"]).upper()
-    assert "CRITICAL" in severity
-    assert "HIGH"     in severity
-    # SARIF output uploaded to the Security tab.
-    assert trivy["with"]["format"] == "sarif"
+    """Each exact platform manifest must pass a blocking full-severity scan."""
+    steps = workflow["jobs"]["validate"]["steps"]
+    scans = [s for s in steps if "aquasecurity/trivy-action" in s.get("uses", "")]
+    assert len(scans) == 2
+    assert {s["with"]["image-ref"] for s in scans} == {"ontomesh-validated:amd64", "ontomesh-validated:arm64"}
+    for scan in scans:
+        opts = scan["with"]
+        assert set(opts["severity"].split(",")) == {"CRITICAL", "HIGH"}
+        assert opts["exit-code"] == "1"
+        assert opts["ignore-unfixed"] is False
+        assert opts["vuln-type"] == "os,library"
+        assert opts["format"] == "json"
+        assert scan["env"]["TRIVY_IMAGE_SRC"] == "docker"
+        assert not scan.get("continue-on-error")
+    freeze = next(s for s in steps if s.get("name", "").startswith("Freeze the scanned"))
+    assert all(steps.index(s) < steps.index(freeze) for s in scans)
+    assert 'trivy convert --format sarif' in freeze["run"]
+    assert '.Metadata.ImageID == $child' in freeze["run"]
 
 
 def test_workflow_uploads_trivy_sarif_to_security_tab(workflow):
     job = workflow["jobs"]["build-and-push"]
-    sarif_uploads = [s for s in job["steps"]
-                     if "codeql-action/upload-sarif" in (s.get("uses") or "")]
-    assert len(sarif_uploads) == 1
+    uploads = [s for s in job["steps"] if "codeql-action/upload-sarif" in s.get("uses", "")]
+    assert len(uploads) == 2
+    assert {(s["with"]["category"], s["with"]["sarif_file"]) for s in uploads} == {
+        ("container-amd64", "release-evidence/amd64.sarif"),
+        ("container-arm64", "release-evidence/arm64.sarif"),
+    }
 
 
 def test_workflow_signs_image_with_cosign(workflow):
-    """Every published tag must be signed via keyless OIDC cosign so
-    consumers can verify the image's provenance without a
-    long-lived signing key in repo secrets."""
-    job = workflow["jobs"]["build-and-push"]
-    # Cosign installer step present.
-    cosign_install = [s for s in job["steps"]
-                      if "sigstore/cosign-installer" in (s.get("uses") or "")]
-    assert len(cosign_install) == 1
-    # Sign step iterates each tag and calls cosign sign --yes.
-    sign_steps = [s for s in job["steps"]
-                  if s.get("name") == "Sign image"]
-    assert len(sign_steps) == 1
-    assert "cosign sign" in sign_steps[0]["run"]
-    # Keyless mode signs against the digest of the build.
-    assert "DIGEST" in sign_steps[0]["env"]
+    """Every published tag is signed by the validated manifest index digest."""
+    steps = workflow["jobs"]["build-and-push"]["steps"]
+    install = [s for s in steps if "sigstore/cosign-installer" in s.get("uses", "")]
+    sign = [s for s in steps if s.get("name") == "Sign every published image by verified index digest"]
+    assert len(install) == len(sign) == 1
+    assert 'cosign sign --yes "${tag}@${DIGEST}"' in sign[0]["run"]
+    assert sign[0]["env"]["DIGEST"] == "${{ needs.validate.outputs.digest }}"
+    copy = next(s for s in steps if s.get("name", "").startswith("Copy the scanned index"))
+    assert steps.index(copy) < steps.index(sign[0])
+    assert "--all --preserve-digests" in copy["run"]
 
 
 def test_workflow_grants_id_token_permission(workflow):
@@ -196,11 +197,27 @@ def test_workflow_publishes_latest_on_tag(workflow):
 
 def test_workflow_publishes_branch_on_manual_run(workflow):
     """A manual workflow_dispatch should let an operator publish a
-    pre-release image off any branch without bumping the version
+    pre-release image off an allowed branch without bumping the version
     tag.  Our compute-tags step handles this."""
     text = WORKFLOW.read_text()
     assert "github.ref_name" in text
     assert "inputs.tag" in text
+
+
+def test_workflow_distinguishes_manifest_and_config_digests(workflow):
+    steps = workflow["jobs"]["validate"]["steps"]
+    prepare = next(s for s in steps if s.get("id") == "prepare")["run"]
+    freeze = next(s for s in steps if s.get("name", "").startswith("Freeze the scanned"))["run"]
+    for command in (prepare, freeze):
+        assert ".[0].Descriptor.digest == $child" in command
+        assert ".[0].Id == $child" in command
+        assert ".[0].Architecture == $arch" in command
+        assert 'endswith("@" + $child)' in command
+    assert ".Metadata.ImageID == $child" in freeze
+    assert ".ArtifactName == $tag" in freeze
+    assert ".Metadata.ImageID" not in prepare
+    assert "test \"$digest\" = \"$BUILD_DIGEST\"" in prepare
+    assert "cmp release-evidence/index.json release-evidence/roundtrip-index.json" in freeze
 
 
 # ── README quickstart ─────────────────────────────────────────────────

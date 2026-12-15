@@ -17,6 +17,7 @@ on:
       - ".dockerignore"
       - "scripts/m1_container_smoke.py"
       - "tests/test_docker.py"
+      - "tests/test_internal_share.py"
       - "compose.yml"
       - ".github/workflows/publish-image.yml"
       - "tests/sparql/**.sparql"

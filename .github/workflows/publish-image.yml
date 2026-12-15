@@ -9,6 +9,8 @@ on:
       - '.dockerignore'
       - 'pyproject.toml'
       - 'scripts/m1_container_smoke.py'
+      - 'tests/test_internal_share.py'
+      - 'tests/test_docker.py'
       - '.github/workflows/publish-image.yml'
   push:
     tags: ["v*.*.*"]
@@ -60,6 +62,14 @@ jobs:
               [[ "$REF_NAME" == main || "$REF_NAME" == develop ]]
             fi
           fi
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Fast publisher and Docker contract preflight
+        run: |
+          python -m pip install pytest PyYAML
+          python -m pytest -q tests/test_internal_share.py tests/test_docker.py --strict-markers --junitxml=publisher-contract.xml
+          python -c 'import xml.etree.ElementTree as E; cases=E.parse("publisher-contract.xml").findall(".//testcase"); assert cases and not any(c.find("skipped") is not None for c in cases)'
       - uses: docker/setup-qemu-action@v3
       - uses: docker/setup-buildx-action@v3
         with:
@@ -80,8 +90,8 @@ jobs:
             sleep 2
           done
           exit 1
-      - name: Build once into runner-local registry and resolve exact platform manifests
-        id: prepare
+      - name: Prepare clean tracked build context
+        id: context
         run: |
           set -euo pipefail
           mkdir -p release-evidence release-bundle
@@ -89,16 +99,35 @@ jobs:
           printf '%s\n' "$GITHUB_RUN_ID" > release-evidence/run-id.txt
           context=$(mktemp -d "$RUNNER_TEMP/ontomesh-release.XXXXXX")
           git archive HEAD | tar -x -C "$context"
+          echo "path=$context" >> "$GITHUB_OUTPUT"
+      - name: Build once into runner-local registry
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: ${{ steps.context.outputs.path }}
+          platforms: linux/amd64,linux/arm64
+          outputs: type=image,name=127.0.0.1:5000/ontomesh:candidate,push=true,oci-mediatypes=true
+          pull: true
+          cache-from: type=gha,scope=ontomesh-release
+          cache-to: type=gha,scope=ontomesh-release,mode=max
+          provenance: mode=max
+          sbom: true
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.licenses=Apache-2.0
+      - name: Resolve exact platform manifests and local runtime identities
+        id: prepare
+        env:
+          BUILD_METADATA: ${{ steps.build.outputs.metadata }}
+          BUILD_DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
           source=127.0.0.1:5000/ontomesh
-          docker buildx build --pull --platform linux/amd64,linux/arm64 \
-            --output "type=image,name=$source:candidate,push=true,oci-mediatypes=true" \
-            --provenance=mode=max --sbom=true \
-            --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
-            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
-            --label "org.opencontainers.image.licenses=Apache-2.0" \
-            --metadata-file release-evidence/build-metadata.json "$context"
+          printf '%s\n' "$BUILD_METADATA" > release-evidence/build-metadata.json
           digest=$(jq -er '."containerimage.digest"' release-evidence/build-metadata.json)
           [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          test "$digest" = "$BUILD_DIGEST"
           skopeo inspect --tls-verify=false --raw "docker://$source@$digest" > release-evidence/index.json
           test "sha256:$(sha256sum release-evidence/index.json | cut -d' ' -f1)" = "$digest"
           printf '%s\n' "$digest" > release-evidence/index-digest.txt
@@ -116,9 +145,11 @@ jobs:
             jq -e 'any(.layers[]; .annotations["in-toto.io/predicate-type"]=="https://spdx.dev/Document") and any(.layers[]; (.annotations["in-toto.io/predicate-type"] // "") | startswith("https://slsa.dev/provenance/"))' "release-evidence/$arch-attestation.json"
             docker pull --platform "linux/$arch" "$source@$child"
             docker tag "$source@$child" "ontomesh-validated:$arch"
-            config=$(jq -er '.config.digest' "release-evidence/$arch-manifest.json")
-            test "$(docker image inspect --format '{{.Id}}' "ontomesh-validated:$arch")" = "$config"
-            test "$(docker image inspect --format '{{.Architecture}}' "ontomesh-validated:$arch")" = "$arch"
+            # Docker 29 containerd store reports the manifest digest as Id;
+            # an OCI config digest is a different object. Require the actual
+            # descriptor and repository digest, then record the local Id.
+            docker image inspect "ontomesh-validated:$arch" > "release-evidence/$arch-local-image.json"
+            jq -e --arg child "$child" --arg arch "$arch" 'length == 1 and .[0].Descriptor.digest == $child and .[0].Id == $child and .[0].Architecture == $arch and .[0].Os == "linux" and any(.[0].RepoDigests[]?; endswith("@" + $child))' "release-evidence/$arch-local-image.json"
           done
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
       - name: Exercise both exact images (legacy and strict verification)
@@ -181,8 +212,13 @@ jobs:
           for arch in amd64 arm64; do
             # Require actual OS and Python inventories; absent scan evidence is not green.
             jq -e '.Metadata.OS.Family == "alpine" and any(.Results[]; .Class=="os-pkgs") and any(.Results[]; .Class=="lang-pkgs") and ([.Results[] | .Vulnerabilities[]? | select(.Severity=="HIGH" or .Severity=="CRITICAL")] | length == 0)' "release-evidence/$arch-trivy.json"
-            config=$(jq -er '.config.digest' "release-evidence/$arch-manifest.json")
-            test "$(jq -er '.Metadata.ImageID' "release-evidence/$arch-trivy.json")" = "$config"
+            child=$(cat "release-evidence/$arch-digest.txt")
+            # Confirm the scan was of the same local manifest, not an index,
+            # config or retagged image. CI #185 established Trivy reports the
+            # manifest Id for the Docker containerd store.
+            docker image inspect "ontomesh-validated:$arch" > "release-evidence/$arch-postscan-image.json"
+            jq -e --arg child "$child" --arg arch "$arch" 'length == 1 and .[0].Descriptor.digest == $child and .[0].Id == $child and .[0].Architecture == $arch and .[0].Os == "linux" and any(.[0].RepoDigests[]?; endswith("@" + $child))' "release-evidence/$arch-postscan-image.json"
+            jq -e --arg child "$child" --arg tag "ontomesh-validated:$arch" '.ArtifactName == $tag and .Metadata.ImageID == $child and any(.Metadata.RepoDigests[]?; endswith("@" + $child))' "release-evidence/$arch-trivy.json"
             trivy convert --format sarif --output "release-evidence/$arch.sarif" "release-evidence/$arch-trivy.json"
           done
           skopeo copy --all --preserve-digests --src-tls-verify=false \
@@ -195,6 +231,9 @@ jobs:
             child=$(cat "release-evidence/$arch-digest.txt")
             skopeo inspect --tls-verify=false --raw "docker://127.0.0.1:5000/roundtrip@$child" > "release-evidence/$arch-roundtrip.json"
             cmp "release-evidence/$arch-manifest.json" "release-evidence/$arch-roundtrip.json"
+            att=$(jq -er --arg child "$child" '.manifests[] | select(.annotations["vnd.docker.reference.type"]=="attestation-manifest" and .annotations["vnd.docker.reference.digest"]==$child) | .digest' release-evidence/index.json)
+            skopeo inspect --tls-verify=false --raw "docker://127.0.0.1:5000/roundtrip@$att" > "release-evidence/$arch-attestation-roundtrip.json"
+            cmp "release-evidence/$arch-attestation.json" "release-evidence/$arch-attestation-roundtrip.json"
           done
           cp release-evidence/index-digest.txt release-evidence/checkout-sha.txt release-bundle/
           (cd release-bundle && sha256sum candidate.tar > candidate.sha256)
@@ -203,7 +242,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: container-publisher-validation
-          path: release-evidence/
+          path: |
+            release-evidence/
+            publisher-contract.xml
           if-no-files-found: error
       - name: Upload immutable archive only on successful validation
         uses: actions/upload-artifact@v4
