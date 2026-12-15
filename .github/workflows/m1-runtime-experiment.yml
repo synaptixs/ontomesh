@@ -1,0 +1,88 @@
+name: M1 isolated runtime experiment
+on:
+  pull_request:
+    branches: [develop]
+    paths:
+      - 'docker/m1-candidate.Dockerfile'
+      - 'docker/m1-candidate.Dockerfile.dockerignore'
+      - 'scripts/m1_container_smoke.py'
+      - '.github/workflows/m1-runtime-experiment.yml'
+permissions:
+  contents: read
+jobs:
+  candidate:
+    if: github.event.pull_request.head.ref == 'codex/ontomesh-m1-release' && github.event.pull_request.head.repo.full_name == github.repository
+    name: Alpine candidate (${{ matrix.arch }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - name: Resolve immutable multiarch base and build candidate only
+        run: |
+          set -euo pipefail
+          mkdir -p image-evidence
+          git rev-parse HEAD > image-evidence/checkout-sha.txt
+          printf '%s\n' "$GITHUB_RUN_ID" > image-evidence/run-id.txt
+          tag=python:3.12.16-alpine3.25
+          docker buildx imagetools inspect "$tag" > image-evidence/base-manifest.txt
+          digest=$(awk '/^Digest:/ {print $2; exit}' image-evidence/base-manifest.txt)
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          printf '%s@%s\n' "$tag" "$digest" > image-evidence/base-ref.txt
+          docker buildx imagetools inspect --raw "$tag@$digest" > image-evidence/base-index.json
+          context=$(mktemp -d "$RUNNER_TEMP/ontomesh-experiment.XXXXXX")
+          git archive HEAD | tar -x -C "$context"
+          docker buildx build --pull --progress=plain --platform linux/${{ matrix.arch }} \
+            --build-arg "PYTHON_BASE=$tag@$digest" --load --tag ontomesh-experiment:local \
+            -f "$context/docker/m1-candidate.Dockerfile" "$context" 2>&1 | tee image-evidence/build.log
+          docker image inspect ontomesh-experiment:local > image-evidence/image.json
+          test "$(docker image inspect --format '{{.Architecture}}' ontomesh-experiment:local)" = "${{ matrix.arch }}"
+          docker run --rm --network none --entrypoint apk ontomesh-experiment:local info -vv > image-evidence/os-packages.txt
+          for python in /usr/local/bin/python /opt/venv/bin/python; do
+            docker run --rm --network none --entrypoint "$python" ontomesh-experiment:local -c 'import importlib.metadata as m,json; print(json.dumps(sorted((d.metadata["Name"],d.version) for d in m.distributions())))' > "image-evidence/$(echo "$python" | tr / _)-packages.json"
+          done
+      - name: Validate legacy container health and Compose contract
+        run: |
+          set -euo pipefail
+          docker compose -f compose.yml config > /dev/null
+          docker volume create ontomesh-experiment-data
+          docker run -d --network none --name ontomesh-experiment -v ontomesh-experiment-data:/data ontomesh-experiment:local
+          trap 'docker logs ontomesh-experiment > image-evidence/container.log 2>&1 || true; docker rm -f ontomesh-experiment >/dev/null 2>&1 || true' EXIT
+          for attempt in $(seq 1 90); do
+            if docker exec ontomesh-experiment curl -fsS http://127.0.0.1:5051/live > image-evidence/live.json; then
+              python3 -c 'import json; d=json.load(open("image-evidence/live.json")); assert d["status"]=="alive" and d["version"]=="3.11.0"'
+              exit 0
+            fi
+            sleep 2
+          done
+          exit 1
+      - name: Validate actual signed and denied strict paths in image
+        run: |
+          set -euo pipefail
+          docker run --rm -i --network none -v ontomesh-experiment-data:/data --entrypoint python ontomesh-experiment:local - < scripts/m1_container_smoke.py | tee image-evidence/strict-smoke.txt
+          docker run --rm --network none -v ontomesh-experiment-data:/data --entrypoint python ontomesh-experiment:local -c 'import sqlite3; assert sqlite3.connect("/data/m1-smoke.sqlite").execute("SELECT value FROM probe").fetchone()==(42,)'
+      - name: Scan actual local image (same blocking policy)
+        if: always()
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: ontomesh-experiment:local
+          format: json
+          output: image-evidence/trivy.json
+          severity: CRITICAL,HIGH
+          exit-code: "1"
+          ignore-unfixed: false
+          vuln-type: os,library
+      - name: Upload exact experimental evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: m1-alpine-${{ matrix.arch }}
+          path: image-evidence/
+          if-no-files-found: error

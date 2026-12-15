@@ -6,6 +6,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 ---
 
+## [3.11.0] — Unreleased candidate
+
+### Added
+- Opt-in strict compliance archive verification with independently authenticated Ed25519 signer, key and artifact SHA-256 pins.
+- Operator-provisioned trust snapshot with independently pinned current policy digest, key validity, rotation and revocation checks.
+- Canonical `ontoforge verify-compliance` CLI; install the `strict-compliance` extra. No fallback to legacy verification.
+- Separate opt-in strict HTTP WSGI consumer with server-controlled trust and per-artifact authorization; install `strict-compliance,wizard` and follow docs/strict-compliance.md. The default wizard/container remains legacy.
+- Dedicated strict tests, packaging smoke checks, dependency audit and regression evidence.
+- Nonpublishing multi-architecture default image build, liveness and vulnerability release preflight.
+
+### Changed
+- Includes the previously merged develop DB2 driver dependency metadata prerequisite.
+
+### Compatibility and limitations
+- Legacy toolkit, wizard and exporter behavior remain unchanged and must not be described as strict authenticated verification.
+- Trust snapshot authenticity, freshness, authorization and artifact ID binding are deployment responsibilities; synthetic fixtures do not certify real deployment or W3C conformance.
+- Candidate is not release-ready until the applicable acceptance and release gates pass. See docs/strict-compliance.md.
+
 ## [3.10.2] — 2026-08-25 · Repositioning
 
 No functional change. The package description, the boot banner and the wizard

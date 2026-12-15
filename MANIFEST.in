@@ -30,3 +30,10 @@ prune db
 prune .git
 prune .github
 prune .pytest_cache
+
+# CI artifacts and temporary build outputs are never distribution inputs.
+prune compliance-evidence
+prune regression-evidence
+prune service-evidence
+prune build
+prune dist

@@ -7,6 +7,19 @@ on:
       - "src/**.py"
       - "onboard.py"
       - "toolkit.py"
+      - "compliance/**.py"
+      - "ontoforge/**.py"
+      - "wizard/strict_compliance.py"
+      - "tests/test_compliance_bundle_contract.py"
+      - "pyproject.toml"
+      - "requirements.txt"
+      - "Dockerfile"
+      - ".dockerignore"
+      - "scripts/m1_container_smoke.py"
+      - "tests/test_docker.py"
+      - "tests/test_internal_share.py"
+      - "compose.yml"
+      - ".github/workflows/publish-image.yml"
       - "tests/sparql/**.sparql"
       - ".github/workflows/ontology.yml"
   push:
@@ -53,6 +66,406 @@ jobs:
           name: ontology-artifacts
           path: ${{ env.OUT_PATH }}/
           retention-days: 7
+
+  strict-compliance:
+    name: Strict compliance (Python ${{ matrix.python }})
+    runs-on: ubuntu-latest
+    needs: generate
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.10", "3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install test dependencies
+        run: pip install -e '.[test,wizard]'
+      - name: Run strict compliance tests and coverage
+        run: |
+          mkdir -p compliance-evidence
+          python -m pytest -q tests/test_compliance_bundle_contract.py --strict-markers --junitxml=compliance-evidence/junit.xml --cov=compliance.strict_bundle --cov=ontoforge.cli --cov=wizard.strict_compliance --cov-branch --cov-report=term-missing --cov-report=json:compliance-evidence/coverage.json
+      - name: Enforce coverage and reject skipped tests
+        run: |
+          python - <<'PY'
+          import json
+          import xml.etree.ElementTree as ET
+          t = json.load(open("compliance-evidence/coverage.json"))["totals"]
+          line = 100*t["covered_lines"]/t["num_statements"]
+          branch = 100*t["covered_branches"]/t["num_branches"]
+          print(f"line={line:.2f}% branch={branch:.2f}%")
+          if line < 95 or branch < 90:
+              raise SystemExit("Strict compliance coverage below mandatory threshold")
+          files = json.load(open("compliance-evidence/coverage.json"))["files"]
+          for module in ("strict_bundle.py", "ontoforge/cli.py", "wizard/strict_compliance.py"):
+              matches = [d["summary"] for path, d in files.items() if path.endswith(module)]
+              if len(matches) != 1:
+                  raise SystemExit(f"Missing or ambiguous coverage: {module}")
+              s = matches[0]
+              if 100*s["covered_lines"]/s["num_statements"] < 95 or 100*s["covered_branches"]/s["num_branches"] < 90:
+                  raise SystemExit(f"{module} coverage below mandatory threshold")
+          cases = ET.parse("compliance-evidence/junit.xml").findall(".//testcase")
+          if not cases or any(c.find("skipped") is not None for c in cases):
+              raise SystemExit("missing or skipped mandatory test")
+          bundle_cases = [c for c in cases if c.get("classname", "").endswith("test_compliance_bundle_contract")]
+          if len(bundle_cases) < 125:
+              raise SystemExit("missing mandatory compliance bundle contract tests")
+          PY
+      - name: Build distributions and test installed strict consumer (no publish)
+        if: matrix.python == '3.12'
+        run: |
+          python -m pip install build twine
+          # Export only tracked content from the exact tested merge checkout.
+          # CI reports, editable install metadata and untracked files cannot
+          # enter the build context, even if setuptools discovers namespaces.
+          release_src=$(mktemp -d "$RUNNER_TEMP/ontomesh-release-src.XXXXXX")
+          git archive HEAD | tar -x -C "$release_src"
+          python -m build --outdir "$PWD/compliance-evidence/distributions" "$release_src"
+          python -m twine check --strict compliance-evidence/distributions/*
+          python - <<'PY'
+          import tarfile
+          import zipfile
+          from pathlib import Path, PurePosixPath
+          root = Path("compliance-evidence/distributions")
+          wheel, = root.glob("*.whl")
+          sdist, = root.glob("*.tar.gz")
+          forbidden = {"compliance-evidence", "regression-evidence", "service-evidence",
+                       ".git", ".github", ".pytest_cache", "__pycache__", "build", "dist"}
+          with zipfile.ZipFile(wheel) as archive:
+              if archive.testzip() is not None:
+                  raise SystemExit("Corrupt wheel member")
+              wheel_names = archive.namelist()
+          with tarfile.open(sdist, "r:gz") as archive:
+              sdist_names = archive.getnames()
+          for names in (wheel_names, sdist_names):
+              if not names:
+                  raise SystemExit("Empty distribution")
+              for name in names:
+                  parts = PurePosixPath(name).parts
+                  if forbidden.intersection(parts) or ".." in parts or name.startswith("/"):
+                      raise SystemExit(f"Forbidden distribution member: {name}")
+          for path in ("compliance/strict_bundle.py", "ontoforge/cli.py", "wizard/strict_compliance.py"):
+              if path not in wheel_names or not any(n.endswith("/" + path) for n in sdist_names):
+                  raise SystemExit(f"Missing strict consumer: {path}")
+          print(f"Distribution contents checked: wheel={len(wheel_names)}, sdist={len(sdist_names)}")
+          PY
+          sha256sum compliance-evidence/distributions/* > compliance-evidence/distribution-sha256.txt
+          wheel=$(realpath compliance-evidence/distributions/*.whl)
+          python -m venv "$RUNNER_TEMP/ontomesh-smoke"
+          smoke="$RUNNER_TEMP/ontomesh-smoke/bin"
+          "$smoke/python" -m pip install --upgrade "pip==26.3.1"
+          "$smoke/pip" install "$wheel[strict-compliance,wizard]"
+          "$smoke/pip" check
+          cd "$RUNNER_TEMP"
+          "$smoke/python" -c 'from importlib.metadata import version; import ontoforge; import compliance.strict_bundle; from wizard.strict_compliance import create_app; assert ontoforge.__version__ == version("ontoforge")'
+          "$smoke/ontoforge" verify-compliance --help
+          if "$smoke/ontoforge" verify-compliance nonexistent.zip --policy nonexistent.json --artifact-id absent --policy-sha256 "$(printf '%064d' 0)"; then
+            echo "Unexpected acceptance by installed strict verifier"
+            exit 1
+          else
+            status=$?
+            test "$status" -eq 1
+          fi
+      - name: Independently audit installed strict dependencies
+        if: matrix.python == '3.12'
+        run: |
+          set -eu
+          smoke="$RUNNER_TEMP/ontomesh-smoke/bin"
+          "$smoke/python" -c 'import importlib.metadata as m; print("\n".join(sorted(f"{d.metadata[chr(78)+chr(97)+chr(109)+chr(101)]}=={d.version}" for d in m.distributions() if d.metadata[chr(78)+chr(97)+chr(109)+chr(101)].lower() != "ontoforge")))' > compliance-evidence/installed-dependencies.txt
+          python -m venv "$RUNNER_TEMP/audit"
+          "$RUNNER_TEMP/audit/bin/python" -m pip install --upgrade "pip==26.3.1"
+          "$RUNNER_TEMP/audit/bin/pip" install pip-audit
+          "$RUNNER_TEMP/audit/bin/pip-audit" --strict --no-deps --disable-pip -r compliance-evidence/installed-dependencies.txt --format json --output compliance-evidence/dependency-audit.json
+      - name: Record exact checkout
+        if: always()
+        run: |
+          mkdir -p compliance-evidence
+          git rev-parse HEAD > compliance-evidence/checkout-sha.txt
+          printf '%s\n' "$GITHUB_RUN_ID" > compliance-evidence/run-id.txt
+      - name: Upload strict compliance evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: strict-compliance-${{ matrix.python }}
+          path: compliance-evidence/
+          if-no-files-found: error
+
+  full-python-regression:
+    name: Full Python regression comparison
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    needs: generate
+    # Both complete suites run sequentially; run #161 exhausted 35 minutes
+    # after a 26m36s baseline. Keep a bounded budget without dropping tests.
+    timeout-minutes: 75
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: candidate
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: baseline
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          name: ontology-artifacts
+          path: generated-baseline
+      - name: Run documented suite against base and candidate
+        env:
+          ONTOMESH_SOSA_BASELINE: ${{ github.workspace }}/generated-baseline/ontology
+        run: |
+          set -eu
+          mkdir -p regression-evidence
+          for side in baseline candidate; do
+            (
+              cd "$side"
+              python -m venv .regression-venv
+              .regression-venv/bin/python -m pip install -e '.[wizard,test,mining,drift,ollama]' 'pytest-cov>=6.0' 'hypothesis>=6.100'
+              .regression-venv/bin/python -m pip freeze > "../regression-evidence/$side-dependencies.txt"
+              git rev-parse HEAD > "../regression-evidence/$side-sha.txt"
+              code=0
+              started=$SECONDS
+              printf 'started\n' > "../regression-evidence/$side-status.txt"
+              .regression-venv/bin/python -m pytest tests/ -q \
+                --ignore=tests/test_postgres_backend.py \
+                --ignore=tests/test_events_bus_redis.py \
+                --junitxml="../regression-evidence/$side.xml" || code=$?
+              printf '%s\n' "$code" > "../regression-evidence/$side-exit.txt"
+              printf '%s\n' "$((SECONDS-started))" > "../regression-evidence/$side-elapsed-seconds.txt"
+              printf 'completed\n' > "../regression-evidence/$side-status.txt"
+              # 1 = test failures; compare below. Collection/internal errors
+              # and empty suites cannot be accepted as historical debt.
+              test "$code" -le 1
+            )
+          done
+      - name: Reject newly failing, missing or skipped tests
+        run: |
+          python - <<'PY'
+          import json
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+          root = Path("regression-evidence")
+          def cases(side):
+              result = {}
+              for c in ET.parse(root / f"{side}.xml").findall(".//testcase"):
+                  key = c.get("classname", "") + "::" + c.get("name", "")
+                  status = next((x for x in ("error","failure","skipped") if c.find(x) is not None), "pass")
+                  if key in result:
+                      raise SystemExit(f"duplicate test identity: {key}")
+                  result[key] = status
+              if not result:
+                  raise SystemExit(f"empty test suite: {side}")
+              return result
+          a, b = cases("baseline"), cases("candidate")
+          missing = sorted(set(a)-set(b))
+          regressions = sorted(k for k,v in b.items() if v != "pass" and (k not in a or a[k] != v))
+          from collections import Counter
+          report = dict(baseline=dict(Counter(a.values())),candidate=dict(Counter(b.values())),
+                        missing=missing,new_regressions=regressions,
+                        baseline_nonpassing={k:v for k,v in a.items() if v!="pass"},
+                        candidate_nonpassing={k:v for k,v in b.items() if v!="pass"},
+                        exclusions=["tests/test_postgres_backend.py","tests/test_events_bus_redis.py"])
+          (root/"comparison.json").write_text(json.dumps(report,indent=2,sort_keys=True))
+          print(json.dumps(report,indent=2))
+          if missing or regressions:
+              raise SystemExit("Python regression gate failed")
+          PY
+      - name: Upload full regression evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: full-python-regression
+          path: regression-evidence/
+          if-no-files-found: error
+
+  service-backed-regression:
+    name: PostgreSQL and Redis integration gate
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: test
+          POSTGRES_PASSWORD: test
+          POSTGRES_DB: test
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -U test -d test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+      redis:
+        image: redis:7
+        ports:
+          - 6379/tcp
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install service test dependencies
+        run: pip install -e '.[wizard,test,postgres,redis]'
+      - name: Run mandatory service suites
+        env:
+          ONTOMESH_TEST_PG_URL: postgresql://test:test@127.0.0.1:${{ job.services.postgres.ports[5432] }}/test
+          ONTOMESH_TEST_REDIS_URL: redis://127.0.0.1:${{ job.services.redis.ports[6379] }}/0
+        run: |
+          set -eu
+          mkdir -p service-evidence
+          git rev-parse HEAD > service-evidence/checkout-sha.txt
+          printf '%s\n' "${{ github.event.pull_request.head.sha }}" > service-evidence/pr-head-sha.txt
+          printf '%s\n' "$GITHUB_RUN_ID" > service-evidence/run-id.txt
+          python -m pip freeze > service-evidence/dependencies.txt
+          python - <<'PY'
+          import os
+          import psycopg
+          import redis
+          with psycopg.connect(os.environ["ONTOMESH_TEST_PG_URL"]) as conn:
+              assert conn.execute("SELECT 1").fetchone() == (1,)
+              pg_version = conn.execute("SHOW server_version").fetchone()[0]
+          with redis.Redis.from_url(os.environ["ONTOMESH_TEST_REDIS_URL"]) as client:
+              assert client.ping()
+              redis_version = client.info("server")["redis_version"]
+          from pathlib import Path
+          Path("service-evidence/service-versions.txt").write_text(
+              f"PostgreSQL {pg_version}\nRedis {redis_version}\n"
+          )
+          PY
+          python -m pytest -q tests/test_postgres_backend.py tests/test_events_bus_redis.py \
+            --strict-markers --junitxml=service-evidence/junit.xml
+      - name: Reject skipped, missing or nonpassing service tests
+        if: always()
+        run: |
+          python - <<'PY'
+          import json
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+          root = Path("service-evidence")
+          cases = ET.parse(root / "junit.xml").findall(".//testcase")
+          pg = [c for c in cases if c.get("classname", "").endswith("test_postgres_backend")]
+          live_pg = [c for c in pg if "[postgres]" in c.get("name", "")]
+          redis = [c for c in cases if c.get("classname", "").endswith("test_events_bus_redis")]
+          nonpassing = [
+              c.get("classname", "") + "::" + c.get("name", "")
+              for c in cases
+              if any(c.find(tag) is not None for tag in ("skipped", "failure", "error"))
+          ]
+          report = dict(total=len(cases), postgres_suite=len(pg), live_postgres=len(live_pg),
+                        redis_suite=len(redis), nonpassing=nonpassing)
+          (root / "summary.json").write_text(json.dumps(report, indent=2, sort_keys=True))
+          print(json.dumps(report, indent=2))
+          if not live_pg or not redis or nonpassing:
+              raise SystemExit("Live service tests missing, skipped or nonpassing")
+          PY
+      - name: Upload service test evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: service-backed-regression
+          path: service-evidence/
+          if-no-files-found: error
+
+
+  # Version tags also publish container images. Validate both architectures
+  # before release; this job never logs in or pushes to a registry.
+  release-image-preflight:
+    name: Release image preflight (${{ matrix.arch }})
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - name: Build committed default image without publication
+        run: |
+          set -eu
+          mkdir -p image-evidence
+          git rev-parse HEAD > image-evidence/checkout-sha.txt
+          printf '%s\n' "$GITHUB_RUN_ID" > image-evidence/run-id.txt
+          context=$(mktemp -d "$RUNNER_TEMP/ontomesh-image.XXXXXX")
+          git archive HEAD | tar -x -C "$context"
+          base_ref=$(awk '/^FROM python:/ {print $2; exit}' "$context/Dockerfile")
+          printf '%s\n' "$base_ref" > image-evidence/base-ref.txt
+          docker buildx imagetools inspect --raw "$base_ref" > image-evidence/base-index.json
+          docker buildx build --pull --platform linux/${{ matrix.arch }} --load --tag ontomesh-preflight:local "$context"
+          docker image inspect ontomesh-preflight:local > image-evidence/image.json
+          docker run --rm --network none --entrypoint apk ontomesh-preflight:local info -vv > image-evidence/os-packages.txt
+          for python in /usr/local/bin/python /opt/venv/bin/python; do
+            docker run --rm --network none --entrypoint "$python" ontomesh-preflight:local -c 'import importlib.metadata as m,json; print(json.dumps(sorted((d.metadata["Name"],d.version) for d in m.distributions())))' > "image-evidence/$(echo "$python" | tr / _)-packages.json"
+          done
+          test "$(docker image inspect --format '{{.Architecture}}' ontomesh-preflight:local)" = "${{ matrix.arch }}"
+      - name: Verify default image version, nonroot user and legacy health
+        run: |
+          set -euo pipefail
+          expected=$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
+          docker compose -f compose.yml config > /dev/null
+          docker run --rm --network none --entrypoint python ontomesh-preflight:local -c 'import os, sys, ontoforge; assert os.getuid() == 10001; assert os.getgid() == 10001; assert ontoforge.__version__ == sys.argv[1]' "$expected"
+          docker run --rm --network none --entrypoint ontoforge ontomesh-preflight:local --help > image-evidence/cli-help.txt
+          docker volume create ontomesh-preflight-data
+          docker run -d --network none --name ontomesh-preflight -v ontomesh-preflight-data:/data ontomesh-preflight:local
+          trap 'docker logs ontomesh-preflight > image-evidence/container.log 2>&1 || true; docker rm -f ontomesh-preflight >/dev/null 2>&1 || true' EXIT
+          for attempt in $(seq 1 90); do
+            if docker exec ontomesh-preflight curl -fsS http://127.0.0.1:5051/live > image-evidence/live.txt; then
+              python3 -c 'import json,sys; d=json.load(open("image-evidence/live.txt")); assert d["status"]=="alive" and d["version"]==sys.argv[1]' "$expected"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo 'Default image liveness did not pass' >&2
+          exit 1
+      - name: Validate actual signed and denied strict paths in default image
+        run: |
+          set -euo pipefail
+          docker run --rm -i --network none -v ontomesh-preflight-data:/data --entrypoint python ontomesh-preflight:local - < scripts/m1_container_smoke.py | tee image-evidence/strict-smoke.txt
+          docker run --rm --network none -v ontomesh-preflight-data:/data --entrypoint python ontomesh-preflight:local -c 'import sqlite3; assert sqlite3.connect("/data/m1-smoke.sqlite").execute("SELECT value FROM probe").fetchone()==(42,)'
+      - name: Remove disposable preflight volume
+        if: always()
+        run: docker volume rm ontomesh-preflight-data || true
+      - name: Scan local image before release (no push)
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: ontomesh-preflight:local
+          format: json
+          output: image-evidence/trivy.json
+          severity: CRITICAL,HIGH
+          exit-code: "1"
+          ignore-unfixed: false
+          vuln-type: os,library
+      - name: Upload image preflight evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-image-${{ matrix.arch }}
+          path: image-evidence/
+          if-no-files-found: error
 
   # ── Stage 1b: Artifact quality ratchet ───────────────────────────────────
   # Phase 0 of ONTOLOGY_ROADMAP.md. Before this gate, nothing in CI could
